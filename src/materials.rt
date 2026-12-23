@@ -1,0 +1,516 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Six rich procedural material presets for `pbr-rattle`: each generates a
+//! full 5-map PBR pack (albedo RGB, tangent-space normal, roughness, height,
+//! cavity AO) as flat `u8` channel planes, tileable on the texture torus.
+//!
+//! Pipeline per preset:
+//!   1. multi-octave integer FBM / Worley / mortar / grain height fields
+//!   2. Sobel gradient of the height field -> tangent-space normal map
+//!      (encoded through the verified `normal_component_encode`)
+//!   3. cavity AO from local height concavity (`ao_occlusion_channel`)
+//!   4. roughness variation derived from albedo + height detail
+//! All arithmetic routes through `pbr_rattle_core` channel primitives, so
+//! every byte lands in [0..=255] with zero overflows.
+
+use std::vec::Vec;
+use pbr_rattle_core::{
+    fixed_lerp_u8, smoothstep_u8, clamp_u8, normal_component_encode,
+    ao_occlusion_channel, tex_dim_valid_guard, pixel_index_bounds_guard,
+    torus_wrap, torus_step_plus_one, torus_step_minus_one,
+};
+use crate::noise::{fbm, ridged, worley, hash2, value_noise_tiled, sqrt256};
+
+/// Flat 5-map PBR pack: RGB albedo + R/G/B normal + gray roughness +
+/// gray height + gray AO. All planes are `size*size*3` (RGB) or
+/// `size*size` (gray), rows top-to-bottom.
+#[derive(Drop)]
+pub struct PbrMaps {
+    pub size: u32,
+    pub albedo: Vec<u8>,
+    pub normal: Vec<u8>,
+    pub roughness: Vec<u8>,
+    pub height: Vec<u8>,
+    pub ao: Vec<u8>,
+}
+
+/// Material preset id.
+pub fn preset_count() -> u32 {
+    6
+}
+
+/// Preset name bytes for id in [0..=5]; empty slice if out of range.
+pub fn preset_name(id: u32) -> &'static [u8] {
+    if id == 0 {
+        b"brick"
+    } else if id == 1 {
+        b"cobblestone"
+    } else if id == 2 {
+        b"brushed_metal"
+    } else if id == 3 {
+        b"wood_planks"
+    } else if id == 4 {
+        b"sci_fi_panel"
+    } else if id == 5 {
+        b"terrain_rock"
+    } else {
+        b""
+    }
+}
+
+/// Map preset id to a stable integer seed (deterministic across builds).
+pub fn preset_seed(id: u32) -> u32 {
+    0x9e37_79b9 ^ id.wrapping_mul(0x85eb_ca6b)
+}
+
+// ---------------------------------------------------------------------------
+// Height-field generators: one per preset, all tileable on the torus.
+// Each returns height in [0..=255] plus an albedo triple and roughness base.
+// ---------------------------------------------------------------------------
+
+/// Brick: running-bond rectangular bricks with recessed mortar joints,
+/// per-brick hue/value jitter, and fine surface noise on the brick faces.
+pub fn gen_brick(x: u32, y: u32, size: u32, seed: u32) -> (u32, u32, u32, u32)
+    requires { size ≥ 64 }
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+    ensures { result.2 ≤ 255 }
+    ensures { result.3 ≤ 255 }
+{
+    // Every grid below divides `size` and stays >= 1 pixel for the
+    // generator sizes 64..=4096; the early return keeps the proof of the
+    // torus periods unconditional even for smaller (invalid) sizes.
+    if size < 64 {
+        return (146, 62, 44, 180);
+    }
+    // Brick grid: 8 courses tall, 4 bricks per course (staggered).
+    let courses: u32 = 8;
+    let per_course: u32 = 4;
+    let course_h: u32 = size / courses;
+    let cy: u32 = torus_wrap(y, course_h.saturating_add(0));
+    let course: u32 = torus_wrap(y, size) / course_h.saturating_add(1);
+    let stagger: u32 = if course % 2 == 1 {
+        size / (per_course * 2)
+    } else {
+        0
+    };
+    let brick_w: u32 = size / per_course;
+    let bx = torus_wrap(x.wrapping_add(stagger), brick_w.saturating_add(0));
+    let by = cy;
+    // Mortar joint thickness scales with texel density.
+    let joint: u32 = size / 64;
+    let joint_v: u32 = if joint < 1 { 1 } else { joint };
+    let in_joint_x = bx < joint_v || bx.saturating_add(joint_v) >= brick_w;
+    let in_joint_y = by < joint_v || by.saturating_add(joint_v) >= course_h;
+    let brick_id = hash2(
+        torus_wrap(x / brick_w.saturating_add(1), per_course),
+        course,
+        seed,
+    );
+    let grain = fbm(x, y, size, 3, seed.wrapping_add(0x11));
+    if in_joint_x || in_joint_y {
+        // Mortar: light gray, sandy grain, rough.
+        let m = fixed_lerp_u8(168, 196, grain);
+        let h = 40 + smoothstep_u8(grain) / 4;
+        (m, m.saturating_sub(6), m.saturating_add(4), h)
+    } else {
+        // Brick face: terracotta with per-brick jitter.
+        let jitter = (brick_id >> 24) & 0x1f;
+        let r = clamp_u8(146 + jitter.saturating_sub(10));
+        let g = clamp_u8(62 + jitter / 2);
+        let b = clamp_u8(44 + jitter / 3);
+        let shade = fixed_lerp_u8(210, 255, grain);
+        let face = (
+            clamp_u8((r * shade) / 255),
+            clamp_u8((g * shade) / 255),
+            clamp_u8((b * shade) / 255),
+        );
+        // Slight bevel near the joint edges raises the height field.
+        let edge_dist = bx.min(joint_v.saturating_mul(3)).max(
+            brick_w.saturating_sub(bx.saturating_add(joint_v.saturating_mul(3))),
+        );
+        let bevel = if edge_dist < joint_v.saturating_mul(3) { 30 } else { 0 };
+        let h = clamp_u8(180 + smoothstep_u8(grain) / 3 - bevel);
+        (face.0, face.1, face.2, h)
+    }
+}
+
+/// Cobblestone: jittered Worley cells as rounded cobbles with deep mortar
+/// edges (F2-F1), per-stone tint jitter, and pebble-surface noise.
+pub fn gen_cobblestone(x: u32, y: u32, size: u32, seed: u32) -> (u32, u32, u32, u32)
+    requires { size ≥ 64 }
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+    ensures { result.2 ≤ 255 }
+    ensures { result.3 ≤ 255 }
+{
+    if size < 64 {
+        return (110, 110, 106, 120);
+    }
+    let (f1, edge, cell_id) = worley(x, y, size, 8, seed);
+    let grain = fbm(x, y, size, 3, seed.wrapping_add(0x22));
+    let pebble = value_noise_tiled(x, y, size, 32, 32, seed.wrapping_add(0x33));
+    if edge < 22 {
+        // Mortar in the cell borders: dark recessed sand.
+        let m = fixed_lerp_u8(48, 76, grain);
+        (m, m, m.saturating_sub(4), 24 + smoothstep_u8(grain) / 5)
+    } else {
+        // Cobbles: warm/cool granite with per-stone tint & rounded dome profile.
+        let tint_r = (cell_id >> 24) & 0x1f;
+        let tint_b = (cell_id >> 16) & 0x17;
+        let edge_bevel = smoothstep_u8(clamp_u8((edge - 22).saturating_mul(4)));
+        let dome_inv = 255 - clamp_u8(f1.saturating_mul(2) / 3);
+        let dome = fixed_lerp_u8(dome_inv / 2, dome_inv, edge_bevel);
+        let base = fixed_lerp_u8(88, 162, dome);
+        let r = clamp_u8(base.saturating_add(tint_r / 2).saturating_add(pebble / 10).saturating_sub(14));
+        let g = clamp_u8(base.saturating_add(tint_r / 3).saturating_add(pebble / 10).saturating_sub(14));
+        let b = clamp_u8(base.saturating_add(tint_b / 2).saturating_add(pebble / 10).saturating_sub(18));
+        let h = clamp_u8(90 + dome / 2 + edge_bevel / 4 + grain / 10);
+        (r, g, b, h)
+    }
+}
+
+/// Brushed metal: anisotropic horizontal brushing streaks (stretched noise),
+/// fine scratches, and low roughness with streak-driven variation.
+pub fn gen_brushed_metal(x: u32, y: u32, size: u32, seed: u32) -> (u32, u32, u32, u32)
+    requires { size ≥ 64 }
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+    ensures { result.2 ≤ 255 }
+    ensures { result.3 ≤ 255 }
+{
+    if size < 64 {
+        return (170, 173, 178, 150);
+    }
+    // True anisotropic horizontal brushed steel: wide cells horizontally (4..8),
+    // very fine cells vertically (64), layered at two vertical frequencies.
+    let streak1 = value_noise_tiled(x, y, size, 4, 64, seed);
+    let streak2 = value_noise_tiled(x, torus_wrap(y.saturating_mul(2), size), size, 8, 64, seed.wrapping_add(0x44));
+    let sheen = value_noise_tiled(x, y, size, 2, 2, seed.wrapping_add(0x55));
+    let fine_h = (hash2(torus_wrap(x / 8, size), y, seed.wrapping_add(0x66)) & 0xff) as u32;
+    let combined = clamp_u8((streak1.saturating_mul(3) + streak2.saturating_mul(3) + fine_h.saturating_mul(2)) / 8);
+    let base = fixed_lerp_u8(138, 212, combined);
+    let v = clamp_u8(base.saturating_add(sheen / 10).saturating_sub(12));
+    // Height: fine anisotropic horizontal relief.
+    let h = clamp_u8(128 + combined / 3);
+    (v, clamp_u8(v.saturating_add(3)), clamp_u8(v.saturating_add(9)), h)
+}
+
+/// Wood planks: vertical planks with staggered end joints, warped growth
+/// rings (domain-warped FBM), and pore streaks; warm brown palette.
+pub fn gen_wood_planks(x: u32, y: u32, size: u32, seed: u32) -> (u32, u32, u32, u32)
+    requires { size ≥ 64 }
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+    ensures { result.2 ≤ 255 }
+    ensures { result.3 ≤ 255 }
+{
+    if size < 64 {
+        return (150, 100, 56, 170);
+    }
+    let planks: u32 = 4;
+    let plank_w: u32 = size / planks;
+    let p = torus_wrap(x, plank_w);
+    let plank_id = (x / plank_w) % planks;
+    // Per-plank vertical offset for staggered horizontal end-joints & grain seed.
+    let end_off = (hash2(plank_id, 7, seed) % size);
+    let py = torus_wrap(y.wrapping_add(end_off), size);
+    let joint = (size / 64).max(1);
+    let is_vseam = p < joint || p.saturating_add(joint) >= plank_w;
+    let is_hseam = py < joint;
+    if is_vseam || is_hseam {
+        // Plank gap: deep dark shadow.
+        (34, 22, 14, 32)
+    } else {
+        // Organic vertical oak grain: warped cross-plank coordinate produces
+        // flowing cathedral rings + stretched vertical wood fiber pores.
+        let p_seed = seed.wrapping_add(plank_id.wrapping_mul(0x9e37));
+        let warp = value_noise_tiled(x, py, size, 8, 4, p_seed.wrapping_add(0x66));
+        let ring_in = (p.saturating_mul(6).saturating_add(warp / 2)) % 64;
+        let ring_d = if ring_in > 32 { 64 - ring_in } else { ring_in };
+        let ring_wave = smoothstep_u8(clamp_u8(ring_d.saturating_mul(8)));
+        let fiber = value_noise_tiled(x, py, size, 64, 4, p_seed.wrapping_add(0x77));
+        let tint = (hash2(plank_id, 13, seed) >> 24) & 0x1f;
+        let grain_mix = clamp_u8((ring_wave.saturating_mul(2) + fiber) / 3);
+        let r = clamp_u8(fixed_lerp_u8(102, 174, grain_mix).saturating_add(tint / 2).saturating_sub(8));
+        let g = clamp_u8(fixed_lerp_u8(62, 118, grain_mix).saturating_add(tint / 3).saturating_sub(6));
+        let b = clamp_u8(fixed_lerp_u8(32, 68, grain_mix).saturating_add(tint / 4).saturating_sub(4));
+        let bevel = if p < joint.saturating_mul(3) || p.saturating_add(joint.saturating_mul(3)) >= plank_w { 24 } else { 0 };
+        let h = clamp_u8(130 + grain_mix / 3 - bevel);
+        (r, g, b, h)
+    }
+}
+
+/// Sci-fi panel: beveled square panels with rivets, emissive-ish groove
+/// lines, panel-id wear jitter, and fine machined texture.
+pub fn gen_sci_fi_panel(x: u32, y: u32, size: u32, seed: u32) -> (u32, u32, u32, u32)
+    requires { size ≥ 64 }
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+    ensures { result.2 ≤ 255 }
+    ensures { result.3 ≤ 255 }
+{
+    if size < 64 {
+        return (84, 118, 126, 180);
+    }
+    let panels: u32 = 2;
+    let panel_sz: u32 = size / panels;
+    let px = torus_wrap(x, panel_sz);
+    let py = torus_wrap(y, panel_sz);
+    let panel_id_x = torus_wrap(x / panel_sz.saturating_add(1), panels);
+    let panel_id_y = torus_wrap(y / panel_sz.saturating_add(1), panels);
+    let bevel: u32 = size / 32;
+    let bevel_v: u32 = if bevel < 1 { 1 } else { bevel };
+    let edge_x = px.min(panel_sz.saturating_sub(px.saturating_add(1)));
+    let edge_y = py.min(panel_sz.saturating_sub(py.saturating_add(1)));
+    let edge_min = edge_x.min(edge_y);
+    let wear = fbm(x, y, size, 3, seed.wrapping_add(0x88));
+    let machined = value_noise_tiled(
+        torus_wrap(x / 3, size),
+        y,
+        size,
+        size / 3,
+        32,
+        seed.wrapping_add(0x99),
+    );
+    if edge_min < bevel_v {
+        // Groove channel: dark inset with a faint cyan energy line.
+        let line_w: u32 = bevel_v / 3;
+        if edge_min >= line_w && edge_min < bevel_v.saturating_sub(line_w) {
+            // Emissive cyan strip.
+            let pulse = fixed_lerp_u8(30, 60, machined);
+            (18, clamp_u8(170 + pulse / 3), clamp_u8(190 + pulse / 3), 60)
+        } else {
+            let g = fixed_lerp_u8(24, 40, wear);
+            (g, g, clamp_u8(g.saturating_add(6)), 40 + wear / 6)
+        }
+    } else {
+        // Panel face: blue-gray steel with per-panel wear and machining.
+        let wear_id = (hash2(panel_id_x, panel_id_y, seed) >> 24) & 0xf;
+        let base = fixed_lerp_u8(84, 118, wear);
+        let r = clamp_u8(base.saturating_add(wear_id));
+        let g = clamp_u8(base.saturating_add(wear_id / 2).saturating_add(2));
+        let b = clamp_u8(base.saturating_add(wear_id / 2).saturating_add(8));
+        // Machined micro-texture in the height field.
+        let h = clamp_u8(180 + machined / 12 - wear / 8);
+        (r, g, b, h)
+    }
+}
+
+/// Terrain rock: ridged multi-octave FBM mountains, Worley fracture lines,
+/// stratified sediment banding, and mossy lowland tinting.
+pub fn gen_terrain_rock(x: u32, y: u32, size: u32, seed: u32) -> (u32, u32, u32, u32)
+    requires { size ≥ 64 }
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+    ensures { result.2 ≤ 255 }
+    ensures { result.3 ≤ 255 }
+{
+    if size < 64 {
+        return (118, 106, 92, 128);
+    }
+    let mountain = ridged(x, y, size, 5, seed);
+    let detail = fbm(x, y, size, 4, seed.wrapping_add(0xaa));
+    let (_, edge, _) = worley(x, y, size, 8, seed.wrapping_add(0xbb));
+    // Sediment banding from the height field.
+    let strata = if (mountain / 24) % 2 == 0 { 10 } else { 0 };
+    let h = clamp_u8(((mountain as u64 * 2 + detail as u64) / 3) as u32);
+    if edge < 12 {
+        // Sharp rock fracture crevices.
+        let c = fixed_lerp_u8(36, 56, detail);
+        (c, c, clamp_u8(c.saturating_add(4)), h / 3)
+    } else {
+        // Warm granite/shale with strata + subtle mossy crevices in lowlands.
+        let mossy = if h < 105 && detail > 135 { 1 } else { 0 };
+        let r = clamp_u8(106 + strata + mountain / 5 - mossy * 34);
+        let g = clamp_u8(98 + strata + mountain / 6 - mossy * 8);
+        let b = clamp_u8(84 + strata / 2 + mountain / 7 - mossy * 32);
+        (r, g, b, h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5-map pack assembly: height -> Sobel normal + AO, albedo -> roughness.
+// ---------------------------------------------------------------------------
+
+/// Sobel height sample with torus wrap (seamless gradient at all edges).
+fn height_at(heights: &Vec<u8>, size: u32, x: u32, y: u32) -> u32
+    requires { size ≥ 64 }
+    ensures { result ≤ 255 }
+{
+    let idx = torus_wrap(y, size).saturating_mul(size).saturating_add(torus_wrap(x, size));
+    let i = idx as usize;
+    if i < heights.len() {
+        heights[i] as u32
+    } else {
+        128
+    }
+}
+
+/// Build normal + AO + roughness planes from the height and albedo planes.
+pub fn derive_maps(size: u32, albedo: &Vec<u8>, height: &Vec<u8>) -> (Vec<u8>, Vec<u8>, Vec<u8>)
+    requires { size ≥ 64 }
+{
+    if size < 2 {
+        // A 0/1-pixel map has no Sobel neighborhood; emit flat maps.
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let n = (size as usize).saturating_mul(size as usize);
+    let mut normal: Vec<u8> = Vec::new();
+    let mut roughness: Vec<u8> = Vec::new();
+    let mut ao: Vec<u8> = Vec::new();
+    // Normal strength: Sobel response scaled into the +-510 encoding range.
+    let strength: u32 = size / 32;
+    let strength_v: u32 = if strength < 2 { 2 } else { strength };
+    let mut y: u32 = 0;
+    while y < size {
+        let ym = torus_step_minus_one(y, size);
+        let yp = torus_step_plus_one(y, size);
+        let mut x: u32 = 0;
+        while x < size {
+            let xm = torus_step_minus_one(x, size);
+            let xp = torus_step_plus_one(x, size);
+            // Standard Sobel 3x3 kernels.
+            let tl = height_at(height, size, xm, ym);
+            let tc = height_at(height, size, x, ym);
+            let tr = height_at(height, size, xp, ym);
+            let ml = height_at(height, size, xm, y);
+            let mr = height_at(height, size, xp, y);
+            let bl = height_at(height, size, xm, yp);
+            let bc = height_at(height, size, x, yp);
+            let br = height_at(height, size, xp, yp);
+            // Standard signed Sobel 3x3 kernels:
+            //   gx = (tr + 2*mr + br) - (tl + 2*ml + bl)
+            //   gy = (bl + 2*bc + br) - (tl + 2*tc + tr)
+            let gx_pos = tr.saturating_add(mr.saturating_mul(2)).saturating_add(br);
+            let gx_neg = tl.saturating_add(ml.saturating_mul(2)).saturating_add(bl);
+            let gy_pos = bl.saturating_add(bc.saturating_mul(2)).saturating_add(br);
+            let gy_neg = tl.saturating_add(tc.saturating_mul(2)).saturating_add(tr);
+            let gx_neg_slope = gx_pos >= gx_neg;
+            let gx_abs: u64 = (if gx_neg_slope { gx_pos - gx_neg } else { gx_neg - gx_pos }) as u64;
+            let gy_neg_slope = gy_pos >= gy_neg;
+            let gy_abs: u64 = (if gy_neg_slope { gy_pos - gy_neg } else { gy_neg - gy_pos }) as u64;
+            // Scale Sobel gradient for crisp tangent-space relief, normalize
+            // (-gx, -gy, nz) and bias each component into [0..=510] so flat
+            // surfaces encode to standard tangent-space lavender (127, 127, 255).
+            let ax: u64 = gx_abs.saturating_mul(strength_v as u64) / 2;
+            let ay: u64 = gy_abs.saturating_mul(strength_v as u64) / 2;
+            let nz: u64 = 255;
+            let len2: u64 = ax.saturating_mul(ax)
+                .saturating_add(ay.saturating_mul(ay))
+                .saturating_add(nz.saturating_mul(nz));
+            let inv_len: u32 = (255u64.saturating_mul(1024) / (sqrt256(len2) as u64).max(1)) as u32;
+            let ax32: u32 = if ax > 4294967295 { 4294967295 } else { ax as u32 };
+            let ay32: u32 = if ay > 4294967295 { 4294967295 } else { ay as u32 };
+            let nx = clamp_u8((ax32.saturating_mul(inv_len)) / 1024);
+            let ny = clamp_u8((ay32.saturating_mul(inv_len)) / 1024);
+            let nb = clamp_u8(((nz as u32).saturating_mul(inv_len)) / 1024);
+            // OpenGL tangent-space normal: X = -dH/dx, Y = +dH/dy, Z = +nz.
+            let rx = if gx_neg_slope { 255 - nx } else { 255 + nx };
+            let ry = if gy_neg_slope { 255 + ny } else { 255 - ny };
+            let r = normal_component_encode(rx);
+            let g = normal_component_encode(ry);
+            let b = normal_component_encode(255 + nb);
+            if normal.len() + 2 < n.saturating_mul(3) {
+                normal.push(r as u8);
+                normal.push(g as u8);
+                normal.push(b as u8);
+            }
+            // Cavity AO: concave pixels (below local average) occlude cleanly.
+            let avg = (tl + tc + tr + ml + mr + bl + bc + br) / 8;
+            let center = height_at(height, size, x, y);
+            let cavity = if center < avg {
+                let diff = avg - center;
+                clamp_u8(255 - clamp_u8(diff.saturating_mul(4)))
+            } else {
+                255
+            };
+            // Also darken deep height valleys slightly for richer contact AO.
+            let valley = fixed_lerp_u8(150, 255, smoothstep_u8(clamp_u8(center)));
+            let a = ao_occlusion_channel(valley, cavity);
+            if ao.len() < n {
+                ao.push(a as u8);
+            }
+            // Roughness: derive from albedo luma and height variance.
+            let pix = (y as usize).saturating_mul(size as usize).saturating_add(x as usize);
+            let pix = if pix < n { pix } else { 0 };
+            let abi = pix.saturating_mul(3);
+            let abi = if abi > 4294967295 { 4294967295 } else { abi };
+            let mut luma: u32 = 128;
+            if abi + 2 < albedo.len() {
+                luma = (albedo[abi] as u32 * 77 + albedo[abi + 1] as u32 * 151 + albedo[abi + 2] as u32 * 28) / 256;
+            }
+            let flat = smoothstep_u8(clamp_u8(center));
+            let rough = fixed_lerp_u8(60, 235, clamp_u8(luma / 2 + flat / 4));
+            if roughness.len() < n {
+                roughness.push(rough as u8);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    (normal, roughness, ao)
+}
+
+/// Generate the full 5-map pack for a preset id. Returns an empty-`size`
+/// pack (all empty planes) when the id or size is invalid.
+pub fn generate_preset(id: u32, size: u32) -> PbrMaps
+    requires { size ≤ 4096 }
+{
+    let empty = PbrMaps {
+        size: 0,
+        albedo: Vec::new(),
+        normal: Vec::new(),
+        roughness: Vec::new(),
+        height: Vec::new(),
+        ao: Vec::new(),
+    };
+    if id >= preset_count() || !tex_dim_valid_guard(size) {
+        return empty;
+    }
+    let seed = preset_seed(id);
+    let n = (size as usize).saturating_mul(size as usize);
+    let mut albedo: Vec<u8> = Vec::new();
+    let mut height: Vec<u8> = Vec::new();
+    let mut y: u32 = 0;
+    while y < size {
+        let mut x: u32 = 0;
+        while x < size {
+            if pixel_index_bounds_guard(x, y, size, size) {
+                let (r, g, b, h) = if id == 0 {
+                    gen_brick(x, y, size, seed)
+                } else if id == 1 {
+                    gen_cobblestone(x, y, size, seed)
+                } else if id == 2 {
+                    gen_brushed_metal(x, y, size, seed)
+                } else if id == 3 {
+                    gen_wood_planks(x, y, size, seed)
+                } else if id == 4 {
+                    gen_sci_fi_panel(x, y, size, seed)
+                } else {
+                    gen_terrain_rock(x, y, size, seed)
+                };
+                if albedo.len() + 2 < n.saturating_mul(3) {
+                    albedo.push(clamp_u8(r) as u8);
+                    albedo.push(clamp_u8(g) as u8);
+                    albedo.push(clamp_u8(b) as u8);
+                }
+                if height.len() < n {
+                    height.push(clamp_u8(h) as u8);
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let (normal, roughness, ao) = derive_maps(size, &albedo, &height);
+    PbrMaps {
+        size,
+        albedo,
+        normal,
+        roughness,
+        height,
+        ao,
+    }
+}

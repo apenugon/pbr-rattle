@@ -1,0 +1,269 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Deterministic integer-lattice noise toolkit for bit-for-bit reproducible
+//! procedural PBR texture synthesis. All math is fixed-point `u32`/`u64` with
+//! tight caps, torus-wrapped through `pbr_rattle_core` for seamless tiling:
+//! - integer hash lattice (wrap-around multiply / xorshift family)
+//! - smooth bilinear value noise on a torus lattice (quintic fade)
+//! - multi-octave tileable FBM + ridged variants
+//! - Worley / Voronoi cellular noise (F1 distance, F2-F1 edges, cell ids)
+//!
+//! Seamlessness invariant: every lattice period and cell count used here is
+//! a power of two that divides the texture `period`, so each octave and cell
+//! grid wraps exactly on the torus.
+
+use pbr_rattle_core::{
+    torus_wrap, torus_step_plus_one, fixed_lerp_u8, smoothstep_u8, clamp_u8,
+    fbm_octaves_guard,
+};
+
+/// Mix lattice coordinates + seed into a well-distributed 32-bit hash.
+/// Deterministic: pure integer arithmetic (spatial hash family).
+pub fn hash2(x: u32, y: u32, seed: u32) -> u32 {
+    let mut h: u32 = x
+        .wrapping_mul(0x27d4_eb2d)
+        ^ y.wrapping_mul(0x85eb_ca6b)
+        ^ seed.wrapping_mul(0x9e37_79b9)
+        ^ 0x5f35_6495;
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    h
+}
+
+/// Hash a lattice cell into a smooth gradient value in [0..=255].
+pub fn hash_value(x: u32, y: u32, seed: u32) -> u32
+    ensures { result ≤ 255 }
+{
+    hash2(x, y, seed) & 0xff
+}
+
+/// Quintic fade curve on t <= 255 (C2-continuous, endpoints fixed).
+pub fn fade(t: u32) -> u32
+    requires { t ≤ 255 }
+    ensures { result ≤ 255 }
+{
+    // Quintic-ish C2 fade: smoothstep applied twice keeps the result in
+    // [0..=255] because smoothstep_u8 is endpoint-fixed and monotone.
+    let s1 = smoothstep_u8(clamp_u8(t));
+    smoothstep_u8(s1)
+}
+
+/// Largest power of two in {1,2,4,8,16,32,64} that is <= `n` (saturating).
+/// Guarantees a cell count that divides any power-of-two texture period.
+pub fn pow2_cells(n: u32) -> u32
+    ensures { result ≥ 1 }
+    ensures { result ≤ 64 }
+{
+    if n >= 64 {
+        64
+    } else if n >= 32 {
+        32
+    } else if n >= 16 {
+        16
+    } else if n >= 8 {
+        8
+    } else if n >= 4 {
+        4
+    } else if n >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Smooth tileable bilinear value noise with independent per-axis cell
+/// counts (`cells_x`, `cells_y`), each a power of two dividing `period`.
+/// Sub-cell fractional position drives a fade-interpolated lookup of the
+/// four wrapped lattice corners, so the field tiles exactly on the torus.
+pub fn value_noise_tiled(x: u32, y: u32, period: u32, cells_x: u32, cells_y: u32, seed: u32) -> u32
+    requires { period > 0 }
+    ensures { result ≤ 255 }
+{
+    if period == 0 {
+        return 128;
+    }
+    let wx = torus_wrap(x, period);
+    let wy = torus_wrap(y, period);
+    let nx = pow2_cells(cells_x);
+    let ny = pow2_cells(cells_y);
+    // Cell size in pixels: divides period exactly (both powers of two).
+    // Clamp to >= 1 so the divisor below is never zero even when the
+    // period is smaller than the cell count.
+    let sx: u32 = (period / nx).max(1);
+    let sy: u32 = (period / ny).max(1);
+    // Cell index + sub-cell fractional position in [0..=255] fixed point.
+    let cell_x = wx / sx;
+    let cell_y = wy / sy;
+    let fx = clamp_u8(((wx - cell_x.saturating_mul(sx)).saturating_mul(255)) / sx);
+    let fy = clamp_u8(((wy - cell_y.saturating_mul(sy)).saturating_mul(255)) / sy);
+    let tx = fade(fx);
+    let ty = fade(fy);
+    // Wrapped 2x2 lattice neighborhood (torus_step_plus_one on cell index).
+    let x1 = torus_step_plus_one(cell_x, nx);
+    let y1 = torus_step_plus_one(cell_y, ny);
+    let v00 = hash_value(cell_x, cell_y, seed);
+    let v10 = hash_value(x1, cell_y, seed);
+    let v01 = hash_value(cell_x, y1, seed);
+    let v11 = hash_value(x1, y1, seed);
+    let ix0 = fixed_lerp_u8(v00, v10, tx);
+    let ix1 = fixed_lerp_u8(v01, v11, tx);
+    fixed_lerp_u8(ix0, ix1, ty)
+}
+
+/// Tileable multi-octave fractal Brownian motion over the `period` torus.
+/// Octave k uses 4*2^k cells per side (clamped to `period`), amplitude
+/// halved per octave, accumulated in u64 and normalized: result in
+/// [0..=255], exactly periodic with `period`. `octaves` in [1..=8].
+pub fn fbm(x: u32, y: u32, period: u32, octaves: u32, seed: u32) -> u32
+    requires { period > 0 }
+    ensures { result ≤ 255 }
+{
+    let oct = if fbm_octaves_guard(octaves) { octaves } else { 4 };
+    let mut acc: u64 = 0;
+    let mut weight: u64 = 0;
+    // Octaves are 1..=8 by the guard, so the loop runs a bounded number
+    // of times and a `for` index needs no termination measure.
+    for k in 0..oct {
+        let cells: u32 = if k >= 4 { 64 } else { 4 * (1 << k) };
+        let c = if cells > period { period } else { cells };
+        let s = seed.wrapping_add(k.wrapping_mul(0x85eb_ca6b));
+        let v = value_noise_tiled(x, y, period, c, c, s) as u64;
+        let w: u64 = (1u64 << (oct - k - 1)).saturating_mul(1);
+        acc = acc.saturating_add(v.saturating_mul(w));
+        weight = weight.saturating_add(w);
+    }
+    if weight == 0 {
+        return 0;
+    }
+    let norm: u64 = acc / weight;
+    let norm32: u32 = if norm > 4294967295 { 4294967295 } else { norm as u32 };
+    clamp_u8(norm32)
+}
+
+/// Ridge variant: sharp crest lines from the inverted distance of fbm from
+/// the mid-gray plane (rock veins, mountain crests).
+pub fn ridged(x: u32, y: u32, period: u32, octaves: u32, seed: u32) -> u32
+    requires { period > 0 }
+    ensures { result ≤ 255 }
+{
+    let f = fbm(x, y, period, octaves, seed);
+    // f is 0..=255 by fbm's contract, so both branches are bounded by 256.
+    let d = if f > 127 { (f - 127) * 2 } else { (128 - f).saturating_mul(2) };
+    255 - clamp_u8(d)
+}
+
+/// Worley / Voronoi cellular noise: F1 distance and F2-F1 edge distance in
+/// [0..=255], plus the winning feature cell's id hash. The cell grid is a
+/// power-of-two count dividing `period`, feature jitter stays inside the
+/// cell, and torus image-plane replication keeps cells seamless.
+pub fn worley(x: u32, y: u32, period: u32, cells: u32, seed: u32) -> (u32, u32, u32)
+    requires { period > 0 }
+    requires { cells > 0 }
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+{
+    if period == 0 || cells == 0 {
+        return (255, 255, 0);
+    }
+    let n = pow2_cells(cells);
+    let wx = torus_wrap(x, period);
+    let wy = torus_wrap(y, period);
+    // Cell size in pixels (divides period) and the pixel's cell index.
+    // Clamp to >= 1 so the divisors below are never zero.
+    let cs: u32 = (period / n).max(1);
+    let cx = wx / cs;
+    let cy = wy / cs;
+    // Search the 3x3 wrapped feature-cell neighborhood.
+    // Squared distances of features inside the 3x3 cell neighborhood stay
+    // below (2*period)^2 * 2 <= 2^32 for the sizes used; initializing f1/f2
+    // below 2^32 lets the invariant bound them unconditionally.
+    let mut f1: u64 = 4294967295;
+    let mut f2: u64 = 4294967295;
+    let mut cell_id: u32 = 0;
+    for oy in 0..3 {
+        let gy = if oy == 0 {
+            if cy == 0 { n - 1 } else { cy - 1 }
+        } else if oy == 1 {
+            cy
+        } else {
+            torus_step_plus_one(cy, n)
+        };
+        for ox in 0..3 {
+            let gx = if ox == 0 {
+                if cx == 0 { n - 1 } else { cx - 1 }
+            } else if ox == 1 {
+                cx
+            } else {
+                torus_step_plus_one(cx, n)
+            };
+            // Feature point jitter inside this cell, in cell pixels (kept away
+            // from cell walls slightly for natural rounded stones).
+            let jx: u64 = ((hash2(gx, gy, seed) % 200) as u64).saturating_add(28).saturating_mul(cs as u64) / 256;
+            let jy: u64 = ((hash2(gx, gy, seed.wrapping_add(0x1b87)) % 200) as u64).saturating_add(28).saturating_mul(cs as u64) / 256;
+            // Shift both pixel and 3x3 neighbor feature by +cs so all
+            // coordinates stay non-negative and exact across torus wrap!
+            let sub_x: u64 = (wx - cx.saturating_mul(cs)) as u64;
+            let sub_y: u64 = (wy - cy.saturating_mul(cs)) as u64;
+            let pix_x: u64 = (cs as u64).saturating_add(sub_x);
+            let pix_y: u64 = (cs as u64).saturating_add(sub_y);
+            let feat_x: u64 = (ox as u64).saturating_mul(cs as u64).saturating_add(jx);
+            let feat_y: u64 = (oy as u64).saturating_mul(cs as u64).saturating_add(jy);
+            let dx: u64 = if feat_x >= pix_x { feat_x - pix_x } else { pix_x - feat_x };
+            let dy: u64 = if feat_y >= pix_y { feat_y - pix_y } else { pix_y - feat_y };
+            let d2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            if d2 < f1 {
+                f2 = f1;
+                f1 = d2;
+                cell_id = hash2(gx, gy, seed.wrapping_add(0x7f4a));
+            } else if d2 < f2 {
+                f2 = d2;
+            }
+        }
+    }
+    // Scale distances relative to cell size into [0..=255] so the texture
+    // looks identical across 64..=4096 resolutions.
+    let root_f1 = (sqrt256(f1).saturating_mul(255)) / cs;
+    let root_f2 = (sqrt256(f2).saturating_mul(255)) / cs;
+    let edge = if root_f2 > root_f1 { root_f2 - root_f1 } else { 0 };
+    (clamp_u8(root_f1), clamp_u8(edge), cell_id)
+}
+
+/// Floor of the integer square root (binary search, deterministic, exact).
+pub fn sqrt_scaled(v: u64) -> u64 {
+    if v == 0 {
+        return 0;
+    }
+    let mut lo: u64 = 1;
+    let mut hi: u64 = if v < 4294967295 { v } else { 4294967295 };
+    for _ in 0..33 {
+        if lo > hi {
+            break;
+        }
+        let mid: u64 = lo.saturating_add((hi - lo) / 2);
+        let sq: u64 = mid.saturating_mul(mid);
+        if sq <= v {
+            lo = mid.saturating_add(1);
+        } else if mid > 0 {
+            hi = mid - 1;
+        } else {
+            break;
+        }
+    }
+    hi
+}
+
+/// u32-capped floor sqrt of a u64 squared-distance value.
+pub fn sqrt256(v: u64) -> u32
+    ensures { result ≤ 65536 }
+{
+    let r = sqrt_scaled(v);
+    if r > 65536 {
+        65536
+    } else {
+        r as u32
+    }
+}

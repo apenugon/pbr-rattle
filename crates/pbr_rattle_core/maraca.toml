@@ -1,0 +1,10 @@
+[seed]
+name = "pbr_rattle_core"
+version = "0.1.0"
+edition = "2026"
+description = "Formally verified core for pbr-rattle (zero-dependency procedural PBR texture synthesizer): seamless torus tiling invariants, power-of-two texture dimension guards, fixed-point u8-preserving lerp/smoothstep/clamp arithmetic, tangent-space normal encoding, AO occlusion darkening, FBM octave bounds, and PNG buffer-size guards."
+license = "Apache-2.0"
+repository = "https://github.com/apenugon/pbr-rattle"
+keywords = ["pbr", "texture", "tiling", "verified", "graphics", "procedural"]
+
+[dependencies]

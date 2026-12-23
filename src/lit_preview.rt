@@ -1,0 +1,423 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lit-preview + contact-sheet compositor: builds the crisp 3x2
+//! `<preset>_sheet.png` contact sheet (Albedo, Normal, Roughness, Height,
+//! AO, and a Blinn-Phong lit 2x2 seamless-tiled preview) from a `PbrMaps`
+//! pack, with 3x5 bitmap-font cell labels.
+//!
+//! The lit preview applies integer Blinn-Phong shading — fixed key light
+//! `L = normalize(0.5, 0.5, 0.88)` scaled to 256, view `V = +Z`, gloss
+//! driven by the roughness channel, ambient occlusion on ambient only —
+//! with the texture torus-tiled 2x2 so seams are visible at tile borders.
+
+use std::vec::Vec;
+use pbr_rattle_core::{clamp_u8, ao_occlusion_channel, fixed_lerp_u8};
+use crate::materials::PbrMaps;
+
+// ---------------------------------------------------------------------------
+// 3x5 bitmap font (uppercase A-Z, digits, underscore, space).
+// Each glyph packs 5 rows x 3 bits, top row in the highest bits:
+// bit layout per row: bit2 = left column, bit0 = right column.
+// ---------------------------------------------------------------------------
+
+const FONT_A_Z: [u32; 26] = [
+    0b010_101_111_101_101, // A
+    0b110_101_110_101_110, // B
+    0b011_100_100_100_011, // C
+    0b110_101_101_101_110, // D
+    0b111_100_110_100_111, // E
+    0b111_100_110_100_100, // F
+    0b011_100_101_101_011, // G
+    0b101_101_111_101_101, // H
+    0b111_010_010_010_111, // I
+    0b001_001_001_101_010, // J
+    0b101_101_110_101_101, // K
+    0b100_100_100_100_111, // L
+    0b101_111_111_101_101, // M
+    0b101_111_111_111_101, // N
+    0b010_101_101_101_010, // O
+    0b110_101_110_100_100, // P
+    0b010_101_101_110_011, // Q
+    0b110_101_110_101_101, // R
+    0b011_100_010_001_110, // S
+    0b111_010_010_010_010, // T
+    0b101_101_101_101_111, // U
+    0b101_101_101_101_010, // V
+    0b101_101_111_111_101, // W
+    0b101_101_010_101_101, // X
+    0b101_101_010_010_010, // Y
+    0b111_001_010_100_111, // Z
+];
+
+const FONT_0_9: [u32; 10] = [
+    0b111_101_101_101_111, // 0
+    0b010_110_010_010_111, // 1
+    0b111_001_111_100_111, // 2
+    0b111_001_111_001_111, // 3
+    0b101_101_111_001_001, // 4
+    0b111_100_111_001_111, // 5
+    0b111_100_111_101_111, // 6
+    0b111_001_010_010_010, // 7
+    0b111_101_111_101_111, // 8
+    0b111_101_111_001_111, // 9
+];
+
+/// Glyph bitmask for an ASCII byte (space and '_' included); 0 if unknown.
+pub fn glyph_bits(c: u8) -> u32 {
+    if c == b' ' {
+        0
+    } else if c == b'_' {
+        0b000_000_000_000_111
+    } else if c >= b'A' && c <= b'Z' {
+        let idx = (c - b'A') as usize;
+        if idx < FONT_A_Z.len() {
+            FONT_A_Z[idx]
+        } else {
+            0
+        }
+    } else if c >= b'0' && c <= b'9' {
+        let idx = (c - b'0') as usize;
+        if idx < FONT_0_9.len() {
+            FONT_0_9[idx]
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Fill a rectangle in an RGB buffer (bounds-guarded, no panics).
+fn fill_rect(buf: &mut Vec<u8>, w: u32, h: u32, x0: u32, y0: u32, rw: u32, rh: u32, r: u8, g: u8, b: u8)
+    requires { w ≤ 4096 }
+    requires { h ≤ 4096 }
+{
+    // Clamp the rectangle to the buffer first: py < h and px < w hold by
+    // construction, and since w,h <= 4096 the pixel index (py*w+px)*3
+    // cannot overflow u32.
+    let rw_c = if rw > w { w } else { rw };
+    let rh_c = if rh > h { h } else { rh };
+    let x0_c = if x0 > w { w } else { x0 };
+    let y0_c = if y0 > h { h } else { y0 };
+    for y in 0..rh_c {
+        let py = y0_c + y;
+        if py < h {
+            for x in 0..rw_c {
+                let px = x0_c + x;
+                if px < w {
+                    let i = ((py * w + px) * 3) as usize;
+                    if i + 2 < buf.len() {
+                        buf[i] = r;
+                        buf[i + 1] = g;
+                        buf[i + 2] = b;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draw a 3x5 glyph scaled by `scale` with 1*scale px letter spacing.
+/// Returns the x advance. Dark backing box is optional (label legibility).
+fn draw_glyph(buf: &mut Vec<u8>, w: u32, h: u32, x: u32, y: u32, c: u8, scale: u32, fg: (u8, u8, u8), bg: Option<(u8, u8, u8)>) -> u32
+    requires { w ≤ 4096 }
+    requires { h ≤ 4096 }
+    requires { x ≤ 4096 }
+    requires { y ≤ 4096 }
+    ensures { result ≤ 32 }
+{
+    let bits = glyph_bits(c);
+    let s: u32 = if scale < 1 { 1 } else if scale > 8 { 8 } else { scale };
+    if let Some(br) = bg {
+        fill_rect(buf, w, h, x, y, 4 * s, 7 * s, br.0, br.1, br.2);
+    }
+    for row in 0..5 {
+        // Extract this row's 3 bits (row 0 occupies the top 3 bits of 15).
+        let shift = 12 - row * 3;
+        let row_bits: u32 = (bits >> shift) & 0b111;
+        for col in 0..3 {
+            let bit: u32 = (row_bits >> (2 - col)) & 1;
+            if bit == 1 {
+                fill_rect(buf, w, h, x + col * s, y + row * s, s, s, fg.0, fg.1, fg.2);
+            }
+        }
+    }
+    4 * s
+}
+
+/// Draw a label string at (x, y) with a dark backing strip; returns width.
+fn draw_label(buf: &mut Vec<u8>, w: u32, h: u32, x: u32, y: u32, label: &[u8], scale: u32)
+    requires { w ≤ 4096 }
+    requires { h ≤ 4096 }
+    requires { x ≤ 4096 }
+    requires { y ≤ 4096 }
+{
+    let s: u32 = if scale < 1 { 1 } else if scale > 8 { 8 } else { scale };
+    // Labels are at most 11 glyphs ("LIT 2X2 TILED"); clamp the derived
+    // width so the backing-strip rectangles stay inside the sheet.
+    let n_glyphs = if label.len() > 16 { 16 } else { label.len() };
+    let text_w: u32 = (n_glyphs as u32) * 4 * s;
+    // Backing strip.
+    fill_rect(buf, w, h, x.saturating_sub(s), y.saturating_sub(s), text_w + 2 * s, 7 * s + 2 * s, 16, 20, 28);
+    let mut cx: u32 = x;
+    for i in 0..n_glyphs {
+        // cx stays <= x + n_glyphs*4*s and the glyph advance is 4*s, so the
+        // draw_glyph x-argument stays within the 4096 buffer bound.
+        let cx_c = if cx > 4096 { 4096 } else { cx };
+        cx = cx.saturating_add(draw_glyph(buf, w, h, cx_c, y, label[i], s, (235, 240, 248), None));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integer Blinn-Phong shading.
+// ---------------------------------------------------------------------------
+
+/// Fixed key light direction L (unit-ish, scaled to length 256):
+/// (0.5, 0.5, 0.88) normalized * 256 ~= (128, 128, 226) with |L| ~ 256.
+/// Half vector H = normalize(L + V) for V = (0, 0, 256), scaled to 256.
+const LIGHT_X: u32 = 128;
+const LIGHT_Y: u32 = 128;
+const LIGHT_Z: u32 = 226;
+const HALF_X: u32 = 64;
+const HALF_Y: u32 = 64;
+const HALF_Z: u32 = 231;
+
+/// Shade one texel: integer Blinn-Phong (ambient*AO + Lambert diffuse +
+/// nh^8 specular scaled by (1 - roughness)), all in u32 fixed point.
+pub fn blinn_phong_texel(
+    ar: u32,
+    ag: u32,
+    ab: u32,
+    nr: u32,
+    ng: u32,
+    nb: u32,
+    rough: u32,
+    ao: u32,
+) -> (u32, u32, u32)
+    ensures { result.0 ≤ 255 }
+    ensures { result.1 ≤ 255 }
+    ensures { result.2 ≤ 255 }
+{
+    // Every input is clamped to a byte at the door, so all products below
+    // are bounded and no intermediate can overflow u32.
+    let ar = clamp_u8(ar);
+    let ag = clamp_u8(ag);
+    let ab = clamp_u8(ab);
+    let nr = clamp_u8(nr);
+    let ng = clamp_u8(ng);
+    let nb = clamp_u8(nb);
+    let rough = clamp_u8(rough);
+    let ao = clamp_u8(ao);
+    // Decode tangent-space normal from biased bytes (0 = -1, 255 = 0).
+    let nx = (nr as i32 - 128) * 2;
+    let ny = (ng as i32 - 128) * 2;
+    let nz = (nb as i32 - 128) * 2;
+    // N.L / |N| with L scaled to 256 (|N| ~ 255 after normalization).
+    // Each term is at most 256*226 < 2^32, so the i32 sums cannot wrap.
+    let ndl = (nx * (LIGHT_X as i32) + ny * (LIGHT_Y as i32) + nz * (LIGHT_Z as i32)) / 256;
+    let nl: u32 = if ndl > 0 { clamp_u8(ndl as u32) } else { 0 };
+    let ndh = (nx * (HALF_X as i32) + ny * (HALF_Y as i32) + nz * (HALF_Z as i32)) / 256;
+    let nh: u32 = if ndh > 0 { clamp_u8(ndh as u32) } else { 0 };
+    // nh^8 via three squarings (each /(255) keeps the u8 frame). Every
+    // operand is <= 255, so no product wraps u32.
+    let nh_c = clamp_u8(nh);
+    let nh2 = (nh_c * nh_c) / 255;
+    let nh4 = (nh2 * nh2) / 255;
+    let nh8 = (nh4 * nh4) / 255;
+    // Gloss = 1 - roughness; specular strength scales with gloss.
+    let gloss: u32 = 255 - rough;
+    let spec: u32 = (nh8 * gloss) / 255;
+    // Ambient occlusion applies to the ambient term only.
+    let amb: u32 = ao_occlusion_channel(56, ao);
+    // Diffuse light amount (0..=255) with a small fill from above.
+    let diff: u32 = fixed_lerp_u8(64, 255, nl);
+    let r = clamp_u8((ar * diff) / 255 + amb.saturating_add((ar * spec) / 255));
+    let g = clamp_u8((ag * diff) / 255 + amb.saturating_add((ag * spec) / 255));
+    let b = clamp_u8((ab * diff) / 255 + amb.saturating_add(clamp_u8((ab * spec) / 255)));
+    (r, g, b)
+}
+
+/// Lit 2x2 seamless-tiled preview cell (`size x size`): the source texture
+/// is torus-tiled 2x2 with nearest-neighbor 2x downsample per tile, then
+/// Blinn-Phong shaded per texel. Deterministic and seam-revealing.
+pub fn lit_tiled_preview(maps: &PbrMaps, size: u32) -> Vec<u8>
+    requires { size ≥ 64 }
+    requires { size ≤ 4096 }
+{
+    let n = (size as usize).saturating_mul(size as usize);
+    let mut out: Vec<u8> = Vec::new();
+    let tile: u32 = size / 2;
+    if tile == 0 || n == 0 {
+        return out;
+    }
+    for y in 0..size {
+        // Which tile row and local coordinate within the tile.
+        let ty: u32 = y / tile;
+        let ly: u32 = y - ty * tile;
+        // Nearest-neighbor downsample source row (2x decimation), torus-safe.
+        let src_y: u32 = (ly * 2).saturating_add(torus_safe(ty, 1));
+        for x in 0..size {
+            let tx: u32 = x / tile;
+            let lx: u32 = x - tx * tile;
+            let src_x: u32 = (lx * 2).saturating_add(torus_safe(tx, 1));
+            // Tile coordinates are < 2*tile <= size, so src_y,src_x < 2*size
+            // and the plane index stays inside the u32 map.
+            let src_y_c = if src_y >= size { size - 1 } else { src_y };
+            let src_x_c = if src_x >= size { size - 1 } else { src_x };
+            let si = ((src_y_c * size).saturating_add(src_x_c)) as usize;
+            // si < size*size: the 3*si+2 read below stays inside preview.
+            let si = if si < n { si } else { 0 };
+            let ai = si.saturating_mul(3);
+            let (ar, ag, ab) = if ai + 2 < maps.albedo.len() {
+                (
+                    maps.albedo[ai] as u32,
+                    maps.albedo[ai + 1] as u32,
+                    maps.albedo[ai + 2] as u32,
+                )
+            } else {
+                (128, 128, 128)
+            };
+            let (nr, ng, nb) = if ai + 2 < maps.normal.len() {
+                (
+                    maps.normal[ai] as u32,
+                    maps.normal[ai + 1] as u32,
+                    maps.normal[ai + 2] as u32,
+                )
+            } else {
+                (128, 128, 255)
+            };
+            let rough: u32 = if si < maps.roughness.len() { maps.roughness[si] as u32 } else { 160 };
+            let ao: u32 = if si < maps.ao.len() { maps.ao[si] as u32 } else { 255 };
+            let (r, g, b) = blinn_phong_texel(ar, ag, ab, nr, ng, nb, rough, ao);
+            if out.len() + 2 < n.saturating_mul(3) {
+                out.push(r as u8);
+                out.push(g as u8);
+                out.push(b as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Alternate a tile offset by one source texel so adjacent tiles share the
+/// exact seam texel column/row (avoids a doubled-pixel seam artifact).
+fn torus_safe(tile_idx: u32, amount: u32) -> u32 {
+    if tile_idx % 2 == 1 {
+        amount
+    } else {
+        0
+    }
+}
+
+/// Compose the full 3x2 contact sheet: `3*size x 2*size` RGB buffer with
+/// labeled cells (Albedo, Normal, Roughness, Height, AO, Lit 2x2 tiled).
+pub fn build_contact_sheet(maps: &PbrMaps) -> Vec<u8>
+    requires { maps.now.size ≥ 64 }
+    requires { maps.now.size ≤ 4096 }
+{
+    let size = maps.size;
+    let w: u32 = size.saturating_mul(3);
+    let h: u32 = size.saturating_mul(2);
+    let n = (w as usize).saturating_mul(h as usize);
+    let mut sheet: Vec<u8> = Vec::new();
+    for i in 0..n.saturating_mul(3) {
+        sheet.push(10);
+    }
+    if size == 0 || w == 0 || h == 0 {
+        return sheet;
+    }
+    // Cell contents.
+    let preview = lit_tiled_preview(maps, size);
+    let labels: [&'static [u8]; 6] = [
+        b"ALBEDO",
+        b"NORMAL",
+        b"ROUGHNESS",
+        b"HEIGHT",
+        b"AO",
+        b"LIT 2X2 TILED",
+    ];
+    for cell in 0..6 {
+        // cell % 3 <= 2 and cell / 3 <= 1, so cx <= 2*size < w and
+        // cy <= size < h: every cell offset fits inside the sheet.
+        let cell_u = cell as u32;
+        let cx: u32 = (cell_u % 3).saturating_mul(size);
+        let cy: u32 = (cell_u / 3).saturating_mul(size);
+        // Blit the cell plane.
+        for y in 0..size {
+            for x in 0..size {
+                let si = ((y * size).saturating_add(x)) as usize;
+                // cy+y < 2*size = h and cx+x < 3*size = w, so the
+                // destination index stays inside the sheet buffer.
+                let di = (((cy + y) * w).saturating_add(cx + x)) as usize;
+                let di = if di < n { di } else { 0 };
+                let di3 = di.saturating_mul(3);
+                if di3 + 2 < sheet.len() {
+                    if cell == 0 {
+                        // Albedo: RGB plane.
+                        let ai = si.saturating_mul(3);
+                        if ai + 2 < maps.albedo.len() {
+                            sheet[di3] = maps.albedo[ai];
+                            sheet[di3 + 1] = maps.albedo[ai + 1];
+                            sheet[di3 + 2] = maps.albedo[ai + 2];
+                        }
+                    } else if cell == 1 {
+                        // Normal: RGB plane.
+                        let ai = si.saturating_mul(3);
+                        if ai + 2 < maps.normal.len() {
+                            sheet[di3] = maps.normal[ai];
+                            sheet[di3 + 1] = maps.normal[ai + 1];
+                            sheet[di3 + 2] = maps.normal[ai + 2];
+                        }
+                    } else if cell == 5 {
+                        // Lit preview: RGB plane.
+                        let ai = si.saturating_mul(3);
+                        if ai + 2 < preview.len() {
+                            sheet[di3] = preview[ai];
+                            sheet[di3 + 1] = preview[ai + 1];
+                            sheet[di3 + 2] = preview[ai + 2];
+                        }
+                    } else {
+                        // Gray planes replicated to RGB.
+                        let v = if cell == 2 {
+                            gray_at(maps.roughness.as_slice(), si)
+                        } else if cell == 3 {
+                            gray_at(maps.height.as_slice(), si)
+                        } else {
+                            gray_at(maps.ao.as_slice(), si)
+                        };
+                        sheet[di3] = v;
+                        sheet[di3 + 1] = v;
+                        sheet[di3 + 2] = v;
+                    }
+                }
+            }
+        }
+        // Cell label. cx, cy <= 2*size, 3*size <= 12288 but the sheet is
+        // sized 3*size x 2*size with size <= 4096; the +8 inset keeps the
+        // label origin inside the buffer, and draw_label clamps cx internally.
+        let scale: u32 = if size >= 256 { 2 } else { 1 };
+        let lx = if cx + 8 > 4096 { 4096 } else { cx + 8 };
+        let ly = if cy + 8 > 4096 { 4096 } else { cy + 8 };
+        if w <= 4096 && h <= 4096 && lx <= 4096 && ly <= 4096 {
+            draw_label(&mut sheet, w, h, lx, ly, labels[cell_u as usize], scale);
+            // 2px dark separator lines on cell edges (crisp grid).
+            let sep: u32 = 2;
+            fill_rect(&mut sheet, w, h, cx, cy, size, sep, 12, 14, 18);
+            fill_rect(&mut sheet, w, h, cx, cy, sep, size, 12, 14, 18);
+        }
+    }
+    sheet
+}
+
+fn gray_at(plane: &[u8], si: usize) -> u8 {
+    if si < plane.len() {
+        plane[si]
+    } else {
+        128
+    }
+}
+
+fn ai_ok(si: usize, buf: &[u8]) -> bool {
+    si.saturating_mul(3).saturating_add(2) < buf.len()
+}

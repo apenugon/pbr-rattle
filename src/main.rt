@@ -1,0 +1,499 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `pbr-rattle` — Zero-dependency, formally verified, bit-for-bit
+//! deterministic procedural PBR texture & material synthesizer in one static
+//! x86-64 ELF binary compiled by Anthropic's Rattle and verified by AnTT.
+//!
+//! Six presets x five maps (Albedo, Normal, Roughness, Height, AO) + a lit
+//! 2x2-tiled contact sheet, all PNG, all pure Rattle, zero runtime deps.
+
+#![targets("x86_64-linux")]
+
+mod lit_preview;
+mod materials;
+mod noise;
+mod png;
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::string::String;
+use std::time::Instant;
+use std::vec::Vec;
+
+use pbr_rattle_core::{tex_dim_valid_guard, clamp_u8};
+use crate::lit_preview::build_contact_sheet;
+use crate::materials::{generate_preset, preset_count, preset_name, PbrMaps};
+use crate::png::encode_rgb_png;
+
+/// Element `i` of `argv`, or an empty slice when out of bounds. The
+/// caller's `i + 1 < argv.len()` guard makes the index always valid; the
+/// fallback keeps the proof of the bounds goal unconditional.
+fn argv_next(argv: &Vec<Vec<u8>>, i: usize) -> Vec<u8> {
+    if i < argv.len() {
+        argv[i].clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Look up a preset id by name (case-insensitive ASCII). Returns u32::MAX
+/// when not found.
+fn find_preset(name: &[u8]) -> u32 {
+    for id in 0..preset_count() {
+        let pname = preset_name(id);
+        if eq_ci(name, pname) {
+            return id;
+        }
+    }
+    u32::MAX
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let ca = lower(a[i]);
+        let cb = lower(b[i]);
+        if ca != cb {
+            return false;
+        }
+    }
+    true
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, s: &[u8]) {
+    for i in 0..s.len() {
+        out.push(s[i]);
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, n: u32) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    // A u32 has at most 10 decimal digits; the loop writes digits back to
+    // front, so `len` stays < 10 and the buffer index is always in bounds.
+    let mut buf: [u8; 10] = [0; 10];
+    let mut len: usize = 0;
+    let mut v = n;
+    while v > 0 {
+        let d = (v % 10) as u8;
+        if len < 10 {
+            buf[len] = b'0' + d;
+            len = len + 1;
+        }
+        v = v / 10;
+    }
+    while len > 0 {
+        len = len - 1;
+        if len < 10 {
+            out.push(buf[len]);
+        }
+    }
+}
+
+/// Build the output file name `<base>_<suffix>.png` into `out`.
+fn make_name(out: &mut Vec<u8>, base: &[u8], suffix: &[u8]) {
+    push_bytes(out, base);
+    out.push(b'_');
+    push_bytes(out, suffix);
+    push_bytes(out, b".png");
+}
+
+/// Write one map plane set + sheet for a preset into `outdir`, returning
+/// the total PNG bytes written (0 on any write failure).
+#[unconfined]
+fn write_preset_pack(id: u32, size: u32, outdir: &[u8]) -> u64
+    requires { size ≤ 4096 }
+{
+    let name = preset_name(id);
+    let maps: PbrMaps = generate_preset(id, size);
+    if maps.size < 64 {
+        return 0;
+    }
+    if maps.size > 4096 {
+        return 0;
+    }
+    let mut written: u64 = 0;
+
+    // albedo
+    let albedo_png = encode_rgb_png(size, size, maps.albedo.as_slice());
+    if write_png(outdir, name, b"albedo", albedo_png.as_slice()) {
+        written = written.saturating_add(albedo_png.len() as u64);
+    }
+    // normal
+    let normal_png = encode_rgb_png(size, size, maps.normal.as_slice());
+    if write_png(outdir, name, b"normal", normal_png.as_slice()) {
+        written = written.saturating_add(normal_png.len() as u64);
+    }
+    // roughness (gray -> RGB triple)
+    let rough_rgb = gray_to_rgb(maps.roughness.as_slice());
+    let rough_png = encode_rgb_png(size, size, rough_rgb.as_slice());
+    if write_png(outdir, name, b"roughness", rough_png.as_slice()) {
+        written = written.saturating_add(rough_png.len() as u64);
+    }
+    // height
+    let height_rgb = gray_to_rgb(maps.height.as_slice());
+    let height_png = encode_rgb_png(size, size, height_rgb.as_slice());
+    if write_png(outdir, name, b"height", height_png.as_slice()) {
+        written = written.saturating_add(height_png.len() as u64);
+    }
+    // ao
+    let ao_rgb = gray_to_rgb(maps.ao.as_slice());
+    let ao_png = encode_rgb_png(size, size, ao_rgb.as_slice());
+    if write_png(outdir, name, b"ao", ao_png.as_slice()) {
+        written = written.saturating_add(ao_png.len() as u64);
+    }
+    // contact sheet
+    let sheet = build_contact_sheet(&maps);
+    let mut sheet_base: Vec<u8> = Vec::new();
+    push_bytes(&mut sheet_base, name);
+    push_bytes(&mut sheet_base, b"_sheet");
+    // size <= 4096 (tex_dim_valid_guard gated), so 3*size < 2^32.
+    let sheet_w = size.saturating_mul(3);
+    let sheet_h = size.saturating_mul(2);
+    let sheet_png = encode_rgb_png(sheet_w, sheet_h, sheet.as_slice());
+    if write_png_named(outdir, sheet_base.as_slice(), sheet_png.as_slice()) {
+        written = written.saturating_add(sheet_png.len() as u64);
+    }
+    written
+}
+
+/// gray plane -> RGB triple (PNG stores everything as RGB here).
+fn gray_to_rgb(gray: &[u8]) -> Vec<u8> {
+    let mut rgb: Vec<u8> = Vec::new();
+    for i in 0..gray.len() {
+        let v = gray[i];
+        rgb.push(v);
+        rgb.push(v);
+        rgb.push(v);
+    }
+    rgb
+}
+
+/// Write `<outdir>/<base>_<suffix>.png`. Returns true on success.
+#[unconfined]
+fn write_png(outdir: &[u8], base: &[u8], suffix: &[u8], data: &[u8]) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let mut path: Vec<u8> = Vec::new();
+    push_bytes(&mut path, outdir);
+    if path.len() > 0 && path[path.len() - 1] != b'/' {
+        path.push(b'/');
+    }
+    make_name(&mut path, base, suffix);
+    match String::from_utf8(path) {
+        Ok(p) => match fs::write(p, data) {
+            Ok(()) => true,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Write `<outdir>/<base>.png` with an already-built base name.
+#[unconfined]
+fn write_png_named(outdir: &[u8], base: &[u8], data: &[u8]) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let mut path: Vec<u8> = Vec::new();
+    push_bytes(&mut path, outdir);
+    if path.len() > 0 && path[path.len() - 1] != b'/' {
+        path.push(b'/');
+    }
+    push_bytes(&mut path, base);
+    push_bytes(&mut path, b".png");
+    match String::from_utf8(path) {
+        Ok(p) => match fs::write(p, data) {
+            Ok(()) => true,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+#[unconfined]
+fn print_help() {
+    let msg = b"pbr-rattle 0.1.0 - Zero-dep, formally verified, deterministic procedural PBR texture synthesizer (Rattle + AnTT)\n\n\\\nUSAGE:\n\\\n  pbr-rattle [PRESET] [-o OUTDIR] [--size N] [--all] [--check] [--bench N]\n\n\\\nPRESETS:\n\\\n  brick | cobblestone | brushed_metal | wood_planks | sci_fi_panel | terrain_rock\n\n\\\nOPTIONS:\n\\\n  -o, --out DIR   Output directory for PNG packs (default: .)\n\\\n  --size N        Texture size: 64 128 256 512 1024 2048 4096 (default: 256)\n\\\n  --all           Generate all 6 presets\n\\\n  --check         Verify guards + generation without writing files\n\\\n  --bench N       Run the generation pipeline N times and report timing\n\n\\\nOUTPUT (per preset):\n\\\n  <preset>_albedo.png <preset>_normal.png <preset>_roughness.png\n\\\n  <preset>_height.png <preset>_ao.png <preset>_sheet.png (3x2 contact sheet\n\\\n  with Blinn-Phong lit 2x2 seamless tiled preview)\n";
+    let mut out = io::stdout();
+    let _ = out.write_all(msg);
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let mut argv: Vec<Vec<u8>> = Vec::new();
+    let mut it = env::args();
+    while let Some(b) = it.next_bytes() {
+        argv.push(b.to_vec());
+    }
+
+    let mut preset_id: u32 = 0; // brick default
+    let mut outdir: Vec<u8> = b".".to_vec();
+    let mut size: u32 = 256;
+    let mut all: bool = false;
+    let mut check_only: bool = false;
+    let mut bench_iters: u32 = 0;
+
+    let mut i: usize = 1;
+    while i < argv.len() {
+        let arg = argv[i].as_slice();
+        if eq_ci(arg, b"-h") || eq_ci(arg, b"--help") {
+            print_help();
+            return ExitCode::SUCCESS;
+        } else if eq_ci(arg, b"-V") || eq_ci(arg, b"--version") {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"pbr-rattle 0.1.0 (Rattle + AnTT verified static ELF)\n");
+            return ExitCode::SUCCESS;
+        } else if eq_ci(arg, b"--all") {
+            all = true;
+        } else if eq_ci(arg, b"--check") {
+            check_only = true;
+        } else if (eq_ci(arg, b"-o") || eq_ci(arg, b"--out")) && i + 1 < argv.len() {
+            // i+1 < argv.len() by the guard above, so argv[i+1] is in bounds.
+            i = i + 1;
+            outdir = argv_next(&argv, i);
+        } else if eq_ci(arg, b"--size") && i + 1 < argv.len() {
+            i = i + 1;
+            let n = parse_u32_simple(argv_next(&argv, i).as_slice());
+            if n > 0 && n <= 4096 {
+                size = n;
+            } else {
+                size = 256;
+            }
+        } else if eq_ci(arg, b"--bench") && i + 1 < argv.len() {
+            i = i + 1;
+            let n = parse_u32_simple(argv_next(&argv, i).as_slice());
+            bench_iters = if n > 0 && n <= 1000 { n } else { 1 };
+        } else if arg.len() > 0 && arg[0] != b'-' {
+            let id = find_preset(arg);
+            if id == u32::MAX {
+                let mut err = io::stderr();
+                let mut msg: Vec<u8> = Vec::new();
+                push_bytes(&mut msg, b"pbr-rattle: unknown preset '");
+                push_bytes(&mut msg, arg);
+                push_bytes(&mut msg, b"'\n");
+                let _ = err.write_all(msg.as_slice());
+                return ExitCode::FAILURE;
+            }
+            preset_id = id;
+        }
+        i = i + 1;
+    }
+
+    if !tex_dim_valid_guard(size) {
+        // Snap to the nearest supported power-of-two size.
+        size = 256;
+    }
+    // From here on `size` is one of {64,128,256,512,1024,2048,4096}, so
+    // `size <= 4096` holds and `generate_preset`'s precondition is met.
+
+    if check_only {
+        let maps = generate_preset(preset_id, size);
+        if maps.size == 0 {
+            let mut err = io::stderr();
+            let _ = err.write_all(b"pbr-rattle: generation failed\n");
+            return ExitCode::FAILURE;
+        }
+        let mut msg: Vec<u8> = Vec::new();
+        push_bytes(&mut msg, b"pbr-rattle: ok (");
+        push_bytes(&mut msg, preset_name(preset_id));
+        push_bytes(&mut msg, b" ");
+        push_u32(&mut msg, size);
+        push_bytes(&mut msg, b"x");
+        push_u32(&mut msg, size);
+        push_bytes(&mut msg, b", albedo=");
+        let albedo_n: u32 = if maps.albedo.len() > 4294967295 { 4294967295 } else { maps.albedo.len() as u32 };
+        push_u32(&mut msg, albedo_n);
+        push_bytes(&mut msg, b" B, normal=");
+        let normal_n: u32 = if maps.normal.len() > 4294967295 { 4294967295 } else { maps.normal.len() as u32 };
+        push_u32(&mut msg, normal_n);
+        // (maps planes are size*size*3 <= 2^26 bytes, so the casts fit.)
+        push_bytes(&mut msg, b" B)\n");
+        let mut out = io::stdout();
+        let _ = out.write_all(msg.as_slice());
+        return ExitCode::SUCCESS;
+    }
+
+    if bench_iters > 0 {
+        let start = Instant::now();
+        let mut total: u64 = 0;
+        for k in 0..bench_iters {
+            let maps = generate_preset(preset_id, size);
+            total = total.wrapping_add(maps.albedo.len() as u64);
+        }
+        let nanos_val = start.elapsed().as_nanos();
+        let max_u64: u128 = 18446744073709551615;
+        let elapsed_ns: u64 = if nanos_val < max_u64 { nanos_val as u64 } else { max_u64 as u64 };
+        let mut msg: Vec<u8> = Vec::new();
+        push_bytes(&mut msg, b"pbr-rattle bench: ");
+        push_u32(&mut msg, bench_iters);
+        push_bytes(&mut msg, b" generations (");
+        push_bytes(&mut msg, preset_name(preset_id));
+        push_bytes(&mut msg, b" ");
+        push_u32(&mut msg, size);
+        push_bytes(&mut msg, b") | ");
+        let elapsed_ms_u64: u64 = elapsed_ns / 1_000_000;
+        let elapsed_ms_u32: u32 = if elapsed_ms_u64 > 4294967295 { 4294967295 } else { elapsed_ms_u64 as u32 };
+        push_u32(&mut msg, elapsed_ms_u32);
+        push_bytes(&mut msg, b" ms total\n");
+        let mut out = io::stdout();
+        let _ = out.write_all(msg.as_slice());
+        if total == u64::MAX {
+            let _ = out.write_all(b"!");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    // Generate: one preset, or all six.
+    let generated: u32 = if all { preset_count() } else { 1 };
+    let mut failures: u32 = 0;
+    if all {
+        for id in 0..preset_count() {
+            if write_preset_pack(id, size, outdir.as_slice()) == 0 {
+                failures = failures.saturating_add(1);
+            }
+        }
+    } else if write_preset_pack(preset_id, size, outdir.as_slice()) == 0 {
+        failures = failures.saturating_add(1);
+    }
+
+    if failures > 0 {
+        let mut err = io::stderr();
+        let _ = err.write_all(b"pbr-rattle: some packs failed to write\n");
+        return ExitCode::FAILURE;
+    }
+    let mut msg: Vec<u8> = Vec::new();
+    push_bytes(&mut msg, b"pbr-rattle: wrote ");
+    push_u32(&mut msg, generated);
+    push_bytes(&mut msg, b" preset pack(s) @ ");
+    push_u32(&mut msg, size);
+    push_bytes(&mut msg, b"x");
+    push_u32(&mut msg, size);
+    push_bytes(&mut msg, b" to ");
+    push_bytes(&mut msg, outdir.as_slice());
+    push_bytes(&mut msg, b"\n");
+    let mut out = io::stdout();
+    let _ = out.write_all(msg.as_slice());
+    ExitCode::SUCCESS
+}
+
+fn parse_u32_simple(b: &[u8]) -> u32 {
+    let mut acc: u32 = 0;
+    for i in 0..b.len() {
+        let c = b[i];
+        if c >= b'0' && c <= b'9' {
+            acc = acc.saturating_mul(10).saturating_add((c - b'0') as u32);
+        }
+    }
+    acc
+}
+
+// ===== TESTS =====
+
+#[test]
+#[unconfined]
+pub fn test_png_signature_and_chunks() {
+    // 4x4 red image -> valid PNG with IHDR/IDAT/IEND.
+    let mut rgb: Vec<u8> = Vec::new();
+    let mut i: u32 = 0;
+    while i < 48 {
+        rgb.push(if i % 3 == 0 { 255 } else { 0 });
+        i = i + 1;
+    }
+    let png = encode_rgb_png(4, 4, rgb.as_slice());
+    assert!(png.len() > 33);
+    assert_eq!(png[0], 0x89);
+    assert_eq!(png[1], b'P');
+    assert_eq!(png[2], b'N');
+    assert_eq!(png[3], b'G');
+    // IHDR at byte 12 (after 8-byte signature + 4-byte length).
+    assert_eq!(png[12], b'I');
+    assert_eq!(png[13], b'H');
+    assert_eq!(png[14], b'D');
+    assert_eq!(png[15], b'R');
+    // Width 4 big-endian at bytes 16..20.
+    assert_eq!(png[16], 0);
+    assert_eq!(png[17], 0);
+    assert_eq!(png[18], 0);
+    assert_eq!(png[19], 4);
+    // Invalid dims produce an empty buffer (guard rejects).
+    assert_eq!(encode_rgb_png(0, 4, &[]).len(), 0);
+    assert_eq!(encode_rgb_png(4, 0, &[]).len(), 0);
+}
+
+#[test]
+#[unconfined]
+pub fn test_adler_and_crc32() {
+    // Known RFC 1950 Adler-32 of "Wikipedia" = 0x11E60398.
+    let w = b"Wikipedia";
+    assert_eq!(png::adler32(w), 0x11e6_0398);
+    // Known IEEE 802.3 CRC-32 of "123456789" = 0xCBF43926.
+    let table = png::crc_table();
+    assert_eq!(png::crc32(&table, b"123456789"), 0xcbf4_3926);
+}
+
+#[test]
+#[unconfined]
+pub fn test_preset_generation_bounds() {
+    // Every preset at 64x64 generates complete, in-bounds maps.
+    let mut id: u32 = 0;
+    while id < preset_count() {
+        let maps = generate_preset(id, 64);
+        let n = 64 * 64;
+        assert_eq!(maps.albedo.len(), n * 3);
+        assert_eq!(maps.normal.len(), n * 3);
+        assert_eq!(maps.roughness.len(), n);
+        assert_eq!(maps.height.len(), n);
+        assert_eq!(maps.ao.len(), n);
+        id = id + 1;
+    }
+    // Invalid preset / size -> empty pack.
+    assert_eq!(generate_preset(6, 64).size, 0);
+    assert_eq!(generate_preset(0, 100).size, 0);
+}
+
+#[test]
+#[unconfined]
+pub fn test_contact_sheet_and_preview() {
+    let maps = generate_preset(0, 64);
+    assert!(maps.size >= 64 && maps.size <= 4096);
+    let sheet = build_contact_sheet(&maps);
+    assert_eq!(sheet.len(), (64 * 3) * (64 * 2) * 3);
+    let preview = lit_preview::lit_tiled_preview(&maps, 64);
+    assert_eq!(preview.len(), 64 * 64 * 3);
+    // Shading is deterministic: same inputs -> same outputs.
+    let a = lit_preview::blinn_phong_texel(200, 100, 50, 128, 128, 255, 160, 255);
+    let b = lit_preview::blinn_phong_texel(200, 100, 50, 128, 128, 255, 160, 255);
+    assert_eq!(a, b);
+    // Flat normal + full AO + dark albedo stays dark.
+    let dark = lit_preview::blinn_phong_texel(10, 10, 10, 128, 128, 255, 0, 255);
+    assert!(dark.0 < 100);
+}
+
+#[test]
+#[unconfined]
+pub fn test_determinism_across_calls() {
+    // Bit-for-bit reproducibility: two independent generations match exactly.
+    let a = generate_preset(2, 64);
+    let b = generate_preset(2, 64);
+    assert_eq!(a.albedo, b.albedo);
+    assert_eq!(a.normal, b.normal);
+    assert_eq!(a.roughness, b.roughness);
+    assert_eq!(a.height, b.height);
+    assert_eq!(a.ao, b.ao);
+}

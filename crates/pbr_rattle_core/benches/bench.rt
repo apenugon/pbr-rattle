@@ -1,0 +1,119 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("x86_64-linux")]
+
+use pbr_rattle_core::{
+    torus_wrap, torus_step_plus_one, torus_step_minus_one, fixed_lerp_u8,
+    smoothstep_u8, clamp_u8, normal_component_encode, ao_occlusion_channel,
+    tex_dim_valid_guard, pixel_index_bounds_guard, fbm_octaves_guard,
+    png_rgb_buffer_size_guard,
+};
+use std::time::Instant;
+
+const ITERS: u64 = 2_000_000;
+
+#[unconfined]
+fn report(name: &str, total_ns: u64, iters: u64) {
+    let ns100 = (total_ns.saturating_mul(100)) / iters;
+    let whole = ns100 / 100;
+    let frac = ns100 % 100;
+    if frac < 10 {
+        println!("BENCH {} {}.0{}", name, whole, frac);
+    } else {
+        println!("BENCH {} {}.{}", name, whole, frac);
+    }
+}
+
+#[unconfined]
+pub fn main() {
+    let mut acc: u64 = 0;
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 512) as u32);
+        acc = acc.wrapping_add(torus_wrap(x, 512) as u64);
+    }
+    report("torus_wrap", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 512) as u32);
+        acc = acc.wrapping_add(torus_step_plus_one(x, 512) as u64);
+    }
+    report("torus_step_plus_one", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 512) as u32);
+        acc = acc.wrapping_add(torus_step_minus_one(x, 512) as u64);
+    }
+    report("torus_step_minus_one", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 256) as u32);
+        acc = acc.wrapping_add(fixed_lerp_u8(x, 255 - x, (i % 251) as u32) as u64);
+    }
+    report("fixed_lerp_u8", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 256) as u32);
+        acc = acc.wrapping_add(smoothstep_u8(x) as u64);
+    }
+    report("smoothstep_u8", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 512) as u32);
+        acc = acc.wrapping_add(clamp_u8(x) as u64);
+    }
+    report("clamp_u8", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 511) as u32);
+        acc = acc.wrapping_add(normal_component_encode(x) as u64);
+    }
+    report("normal_component_encode", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 256) as u32);
+        acc = acc.wrapping_add(ao_occlusion_channel(x, 255 - x) as u64);
+    }
+    report("ao_occlusion_channel", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 4096) as u32);
+        acc = acc.wrapping_add(tex_dim_valid_guard(x) as u64);
+    }
+    report("tex_dim_valid_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 512) as u32);
+        acc = acc.wrapping_add(pixel_index_bounds_guard(x, x, 512, 512) as u64);
+    }
+    report("pixel_index_bounds_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((i % 9) as u32);
+        acc = acc.wrapping_add(fbm_octaves_guard(x) as u64);
+    }
+    report("fbm_octaves_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let x = std::hint::black_box((64 + (i % 2048)) as u32);
+        acc = acc.wrapping_add(png_rgb_buffer_size_guard(x, x, 3) as u64);
+    }
+    report("png_rgb_buffer_size_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    if acc == u64::MAX {
+        println!("acc={}", acc);
+    }
+}

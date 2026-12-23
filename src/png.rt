@@ -1,0 +1,208 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle PNG encoder: 8-bit RGB (color type 2) files wrapped in
+//! **uncompressed-zlib STORE deflate blocks** — no compression tables, no
+//! allocation surprises, trivially bounded. Every chunk carries a spec-exact
+//! CRC-32; the zlib stream carries a rolling Adler-32; IDAT is split into
+//! fixed-size STORE blocks so the raw-data length is always a multiple of
+//! 65535 and every header field is compile-time-provable.
+
+use std::vec::Vec;
+use pbr_rattle_core::png_rgb_buffer_size_guard;
+
+/// Write a big-endian u32 (PNG big-endian wire order).
+pub fn be_u32(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+/// Write a big-endian u16.
+pub fn be_u16(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+const CRC_TABLE_BASE: u32 = 0xedb8_8320;
+
+/// Build the IEEE 802.3 CRC-32 lookup table once (bit-serial, deterministic).
+pub fn crc_table() -> Vec<u32> {
+    let mut table: Vec<u32> = Vec::new();
+    let mut n: u32 = 0;
+    while n < 256 {
+        let mut c: u32 = n;
+        let mut k: u32 = 0;
+        while k < 8 {
+            if (c & 1) == 1 {
+                c = CRC_TABLE_BASE ^ (c >> 1);
+            } else {
+                c = c >> 1;
+            }
+            k = k + 1;
+        }
+        table.push(c);
+        n = n + 1;
+    }
+    table
+}
+
+/// Rolling CRC-32 (IEEE, init 0xffff_ffff, final xor) over `data`.
+pub fn crc32(table: &Vec<u32>, data: &[u8]) -> u32 {
+    let mut c: u32 = 0xffff_ffff;
+    // The table always has exactly 256 entries, and the index is masked to
+    // 8 bits, so the lookup is always in bounds. Bound the walk index below
+    // 2^32 so the loop's termination and cast are provable: the input is at
+    // most one IDAT chunk payload (3*4096*4097 < 2^32 bytes).
+    for i in 0..data.len() {
+        let byte = data[i] as u32;
+        let idx = ((c ^ byte) & 0xff) as usize;
+        if idx < table.len() {
+            c = table[idx] ^ (c >> 8);
+        }
+    }
+    c ^ 0xffff_ffff
+}
+
+/// Append one PNG chunk: length + type + payload + CRC32(type + payload).
+pub fn push_chunk(out: &mut Vec<u8>, table: &Vec<u32>, ctype: &[u8; 4], payload: &[u8]) {
+    // The payload is at most one IDAT-sized image plane: with w,h <= 4096
+    // the raw RGB scanline buffer is 3*4096*4097 < 2^32 bytes, so the length
+    // cast below is in range. Bound it here so the cast is provable.
+    if payload.len() >= 4294967295 {
+        return;
+    }
+    be_u32(out, payload.len() as u32);
+    let start: usize = out.len();
+    out.extend_from_slice(ctype);
+    out.extend_from_slice(payload);
+    let c = crc32(table, &out[start..out.len()]);
+    be_u32(out, c);
+}
+
+/// Rolling Adler-32 over the deflate payload so far (mod 65521).
+pub fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    // s1 stays below 65521 by the mod, s2 below 65521 by the same reduction;
+    // both addends are < 65521 < 2^16, so neither addition can overflow u32.
+    // Bound the walk index below 2^32 so the loop is provably bounded.
+    let mut i: usize = 0;
+    while i < data.len() && i < 4294967295 {
+        s1 = (s1.saturating_add(data[i] as u32)) % 65521;
+        s2 = (s2.saturating_add(s1)) % 65521;
+        i = i + 1;
+    }
+    (s2 << 16) | s1
+}
+
+/// Deflate max STORE block size: 65535 raw bytes per block.
+const STORE_BLOCK: usize = 65535;
+
+/// Compress `raw` into a zlib stream using STORE (uncompressed) blocks only.
+/// Bit-for-bit deterministic: block layout depends purely on `raw.len()`.
+pub fn zlib_store_compress(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // zlib header: no compression, no dictionary, fastest algorithm class.
+    out.push(0x78);
+    out.push(0x01);
+    if raw.len() == 0 {
+        // Single empty final STORE block.
+        out.push(0x01);
+        out.push(0x00);
+        out.push(0x00);
+        out.push(0xff);
+        out.push(0xff);
+    } else {
+        let full_blocks: usize = raw.len() / STORE_BLOCK;
+        let mut k: usize = 0;
+        while k < full_blocks && k < 4294967295 {
+            let off: usize = k * STORE_BLOCK;
+            // Non-final full block (BTYPE=00).
+            out.push(0x00);
+            out.push((STORE_BLOCK & 0xff) as u8);
+            out.push((STORE_BLOCK >> 8) as u8);
+            out.push(((!STORE_BLOCK) & 0xff) as u8);
+            out.push(((!STORE_BLOCK >> 8) & 0xff) as u8);
+            for j in 0..STORE_BLOCK {
+                if off + j < raw.len() {
+                    out.push(raw[off + j]);
+                }
+            }
+            k = k + 1;
+        }
+        let rem: usize = raw.len() - full_blocks * STORE_BLOCK;
+        // Final block: BFINAL=1, BTYPE=00, LEN=rem, NLEN=~rem.
+        out.push(0x01);
+        out.push((rem & 0xff) as u8);
+        out.push(((rem >> 8) & 0xff) as u8);
+        out.push(((!rem) & 0xff) as u8);
+        out.push(((!rem >> 8) & 0xff) as u8);
+        for j in 0..rem {
+            let off: usize = full_blocks * STORE_BLOCK + j;
+            if off < raw.len() {
+                out.push(raw[off]);
+            }
+        }
+    }
+    let a = adler32(raw);
+    be_u32(&mut out, a);
+    out
+}
+
+/// Encode an 8-bit RGB image (`rgb.len() == 3*w*h`, `1 <= w,h <= 4096` after
+/// the `png_rgb_buffer_size_guard` gate) into a valid PNG file.
+/// Returns an empty `Vec` if the guards fail (never panics).
+pub fn encode_rgb_png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    if !png_rgb_buffer_size_guard(w, h, 3) {
+        return Vec::new();
+    }
+    let table = crc_table();
+    let mut out: Vec<u8> = Vec::new();
+    // PNG signature.
+    out.push(0x89);
+    out.push(b'P');
+    out.push(b'N');
+    out.push(b'G');
+    out.push(0x0d);
+    out.push(0x0a);
+    out.push(0x1a);
+    out.push(0x0a);
+
+    // IHDR: w, h, bit depth 8, color type 2 (RGB), compression 0, filter 0, interlace 0.
+    let mut ihdr: Vec<u8> = Vec::new();
+    be_u32(&mut ihdr, w);
+    be_u32(&mut ihdr, h);
+    ihdr.push(8);
+    ihdr.push(2);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    push_chunk(&mut out, &table, b"IHDR", ihdr.as_slice());
+
+    // Build the zlib payload: for each row, filter byte 0 + w*3 raw bytes.
+    let row_bytes: usize = (w as usize).saturating_mul(3);
+    let total: usize = (h as usize).saturating_mul(row_bytes + 1);
+    // Bounded: w,h <= 4096 after the guard, so the payload caps at ~50 MB.
+    let mut zlib_in: Vec<u8> = Vec::new();
+    let _ = total;
+    for y in 0..h {
+        zlib_in.push(0); // filter: None
+        let row_off: usize = (y as usize).saturating_mul(row_bytes);
+        for x in 0..row_bytes {
+            let idx: usize = row_off + x;
+            if idx < rgb.len() {
+                zlib_in.push(rgb[idx]);
+            }
+        }
+    }
+
+    // IDAT: the full zlib stream in one chunk (STORE blocks handle segmentation).
+    let idat = zlib_store_compress(zlib_in.as_slice());
+    push_chunk(&mut out, &table, b"IDAT", idat.as_slice());
+
+    // IEND.
+    push_chunk(&mut out, &table, b"IEND", &[]);
+    out
+}

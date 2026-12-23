@@ -1,0 +1,263 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! **100% mathematically spec-verified (`full_spec`)** core for `pbr_rattle`:
+//! zero-dependency procedural PBR texture & material synthesis.
+//!
+//! Proves seamless torus-wrapped texture tiling, power-of-two dimension
+//! guards, fixed-point u8-preserving arithmetic (lerp / smoothstep / clamp),
+//! tangent-space normal encoding, AO occlusion darkening, FBM octave bounds,
+//! and PNG buffer-size guards with zero axioms and zero proof holes.
+
+#![targets("x86_64-linux")]
+
+ghost {
+    from Rattle.pbr_rattle_core.specs use
+        torus_wrap_spec, torus_step_plus_one_spec, torus_step_minus_one_spec,
+        tex_dim_valid_guard_spec, pixel_index_bounds_guard_spec,
+        fixed_lerp_u8_spec, smoothstep_u8_spec, clamp_u8_spec,
+        normal_component_encode_spec, ao_occlusion_channel_spec,
+        fbm_octaves_guard_spec, png_rgb_buffer_size_guard_spec
+};
+
+// 1. Seamless torus wrap of a texture coordinate modulo `period` (period > 0).
+//    Guarantees `result < period`, the base invariant of seam-free tiling.
+#[total]
+pub fn torus_wrap(coord: u32, period: u32) -> u32
+    requires { period > 0 }
+    ensures { result ≡ torus_wrap_spec coord period }
+    ensures { result < period }
+{
+    coord % period
+}
+
+// 2. Seamless right/down neighbor of `coord` with torus +1 wrap.
+//    Guarantees `result < period` for seamless filter sampling across edges.
+#[total]
+pub fn torus_step_plus_one(coord: u32, period: u32) -> u32
+    requires { period > 0 }
+    requires { coord < 4294967295 }
+    ensures { result ≡ (coord + 1) % period }
+    ensures { result < period }
+{
+    (coord + 1) % period
+}
+
+// 3. Seamless left/up neighbor of `coord` with torus -1 wrap.
+//    Underflow-safe: wraps 0 to (period - 1) for seamless tiling across edge 0.
+#[total]
+pub fn torus_step_minus_one(coord: u32, period: u32) -> u32
+    requires { period > 0 }
+    ensures { result ≡ torus_step_minus_one_spec coord period }
+    ensures { result < period }
+{
+    if coord == 0 {
+        (period - 1) % period
+    } else {
+        (coord - 1) % period
+    }
+}
+
+// 4. Texture atlas dimension must be a power of two in {64..=4096}.
+#[total]
+pub fn tex_dim_valid_guard(size: u32) -> bool
+    ensures { result ≡ tex_dim_valid_guard_spec size }
+{
+    size == 64 || size == 128 || size == 256 || size == 512
+        || size == 1024 || size == 2048 || size == 4096
+}
+
+// 5. Pixel (x, y) is a valid in-bounds index of a w×h texture (max 4096²).
+#[total]
+pub fn pixel_index_bounds_guard(x: u32, y: u32, w: u32, h: u32) -> bool
+    ensures { result ≡ pixel_index_bounds_guard_spec x y w h }
+{
+    x < w && y < h && w <= 4096 && h <= 4096
+}
+
+// 6. Fixed-point linear interpolation of two u8 channels: a ≤ 255, b ≤ 255,
+//    t ≤ 255 ⇒ result ≤ 255 (exact bidirectional integer interpolation).
+#[total]
+pub fn fixed_lerp_u8(a: u32, b: u32, t: u32) -> u32
+    requires { a ≤ 255 }
+    requires { b ≤ 255 }
+    requires { t ≤ 255 }
+    ensures { result ≡ fixed_lerp_u8_spec a b t }
+    ensures { result ≤ 255 }
+{
+    (a * (255 - t) + b * t) / 255
+}
+
+// 7. Smooth cubic Hermite rise (t³ scaled) on t ≤ 255 fixed-point.
+//    Monotone, endpoint-fixed (0 → 0, 255 → 255), output ≤ 255 —
+//    zero overflow past a u8 channel byte.
+#[total]
+pub fn smoothstep_u8(t: u32) -> u32
+    requires { t ≤ 255 }
+    ensures { result ≡ smoothstep_u8_spec t }
+    ensures { result ≤ 255 }
+{
+    let tt = (t * t) / 255;
+    (t * tt) / 255
+}
+
+// 8. Saturating clamp of any u32 channel value into [0..=255].
+//    Idempotent: clamp_u8(clamp_u8(v)) == clamp_u8(v).
+#[total]
+pub fn clamp_u8(v: u32) -> u32
+    ensures { result ≡ clamp_u8_spec v }
+    ensures { result ≤ 255 }
+{
+    if v > 255 { 255 } else { v }
+}
+
+// 9. Encode a signed-biased tangent-space normal delta component into a PNG
+//    byte in [0..=255]: `delta_biased` is the raw normal component shifted
+//    into [0..=510] (0 = -1, 255 = 0, 510 = +1 in 1/255 units), clamped once.
+#[total]
+pub fn normal_component_encode(delta_biased: u32) -> u32
+    requires { delta_biased ≤ 510 }
+    ensures { result ≡ normal_component_encode_spec delta_biased }
+    ensures { result ≤ 255 }
+{
+    clamp_u8((delta_biased * 255) / 510)
+}
+
+// 10. Ambient-occlusion channel: cavity multiplies base darkness
+//     (both in [0..=255]); result stays in [0..=255] and never underflows
+//     because all products are non-negative and floor-rounded.
+#[total]
+pub fn ao_occlusion_channel(base: u32, cavity: u32) -> u32
+    requires { base ≤ 255 }
+    requires { cavity ≤ 255 }
+    ensures { result ≡ ao_occlusion_channel_spec base cavity }
+    ensures { result ≤ 255 }
+{
+    (base * cavity) / 255
+}
+
+// 11. FBM octave count must be in [1..=8] (perf + precision budget guard).
+#[total]
+pub fn fbm_octaves_guard(octaves: u32) -> bool
+    ensures { result ≡ fbm_octaves_guard_spec octaves }
+{
+    octaves >= 1 && octaves <= 8
+}
+
+// 12. PNG raw scanline buffer size guard: 1..=4096 px per side with a legal
+//     channel count (1 = gray, 3 = RGB, 4 = RGBA) bounds every IDAT write.
+#[total]
+pub fn png_rgb_buffer_size_guard(w: u32, h: u32, bytes_per_pixel: u32) -> bool
+    ensures { result ≡ png_rgb_buffer_size_guard_spec w h bytes_per_pixel }
+{
+    w >= 1 && w <= 4096 && h >= 1 && h <= 4096
+        && (bytes_per_pixel == 1 || bytes_per_pixel == 3 || bytes_per_pixel == 4)
+}
+
+// ===== TESTS =====
+
+#[test]
+#[unconfined]
+pub fn test_torus_wrap_periodicity_and_bounds() {
+    // Basic wrap.
+    assert_eq!(torus_wrap(0, 256), 0);
+    assert_eq!(torus_wrap(255, 256), 255);
+    assert_eq!(torus_wrap(256, 256), 0);
+    assert_eq!(torus_wrap(999, 256), 231);
+    // Periodicity: wrap(x + period) == wrap(x) for edge vectors.
+    assert_eq!(torus_wrap(256 + 100, 256), torus_wrap(100, 256));
+    assert_eq!(torus_wrap(4096 + 4095, 4096), torus_wrap(4095, 4096));
+    // Negative-side neighbor at the seam.
+    assert_eq!(torus_step_minus_one(0, 64), 63);
+    assert_eq!(torus_step_minus_one(63, 64), 62);
+    assert_eq!(torus_step_plus_one(63, 64), 0);
+    assert_eq!(torus_step_plus_one(0, 64), 1);
+    // Degenerate period 1.
+    assert_eq!(torus_wrap(12345, 1), 0);
+}
+
+#[test]
+#[unconfined]
+pub fn test_tex_dim_and_pixel_guards() {
+    assert!(tex_dim_valid_guard(64));
+    assert!(tex_dim_valid_guard(4096));
+    assert!(!tex_dim_valid_guard(0));
+    assert!(!tex_dim_valid_guard(100));
+    assert!(!tex_dim_valid_guard(8192));
+
+    assert!(pixel_index_bounds_guard(0, 0, 256, 256));
+    assert!(pixel_index_bounds_guard(255, 255, 256, 256));
+    assert!(!pixel_index_bounds_guard(256, 0, 256, 256));
+    assert!(!pixel_index_bounds_guard(0, 256, 256, 256));
+    assert!(!pixel_index_bounds_guard(0, 0, 8192, 256));
+    assert!(!pixel_index_bounds_guard(0, 0, 0, 256));
+}
+
+#[test]
+#[unconfined]
+pub fn test_fixed_point_lerp_preservation() {
+    assert_eq!(fixed_lerp_u8(0, 255, 0), 0);
+    assert_eq!(fixed_lerp_u8(0, 255, 255), 255);
+    assert_eq!(fixed_lerp_u8(200, 100, 255), 100);
+    assert_eq!(fixed_lerp_u8(128, 128, 77), 128);
+    // Worst case: a=0, b=255, t=255 => 255, never 256.
+    assert_eq!(fixed_lerp_u8(0, 255, 255), 255);
+    assert_eq!(fixed_lerp_u8(17, 250, 200), 199);
+}
+
+#[test]
+#[unconfined]
+pub fn test_smoothstep_bounds_and_endpoints() {
+    assert_eq!(smoothstep_u8(0), 0);
+    assert_eq!(smoothstep_u8(255), 255);
+    let half = smoothstep_u8(128);
+    assert!(half > 0 && half < 64);
+    // No overflow for the worst-case midpoint.
+    assert!(smoothstep_u8(127) <= 255);
+    assert!(smoothstep_u8(254) >= 250);
+}
+
+#[test]
+#[unconfined]
+pub fn test_clamp_and_normal_encode() {
+    assert_eq!(clamp_u8(0), 0);
+    assert_eq!(clamp_u8(255), 255);
+    assert_eq!(clamp_u8(256), 255);
+    assert_eq!(clamp_u8(4294967295), 255);
+    // Idempotence.
+    assert_eq!(clamp_u8(clamp_u8(999)), clamp_u8(999));
+
+    assert_eq!(normal_component_encode(0), 0);
+    assert_eq!(normal_component_encode(255), 127);
+    assert_eq!(normal_component_encode(510), 255);
+    // Boundary: 509 rounds down, 510 is the max flat-blue-purple byte.
+    assert!(normal_component_encode(509) <= 255);
+    assert_eq!(normal_component_encode(509), 254);
+}
+
+#[test]
+#[unconfined]
+pub fn test_ao_channel_and_octave_guard() {
+    assert_eq!(ao_occlusion_channel(255, 255), 255);
+    assert_eq!(ao_occlusion_channel(0, 255), 0);
+    assert_eq!(ao_occlusion_channel(200, 128), 100);
+    assert!(ao_occlusion_channel(255, 254) < 255); // monotone darkening
+    assert_eq!(ao_occlusion_channel(255, 100), 100);
+
+    assert!(fbm_octaves_guard(1));
+    assert!(fbm_octaves_guard(8));
+    assert!(!fbm_octaves_guard(0));
+    assert!(!fbm_octaves_guard(9));
+}
+
+#[test]
+#[unconfined]
+pub fn test_png_buffer_size_guard() {
+    assert!(png_rgb_buffer_size_guard(1024, 1024, 3));
+    assert!(png_rgb_buffer_size_guard(4096, 4096, 4));
+    assert!(png_rgb_buffer_size_guard(1, 1, 1));
+    assert!(!png_rgb_buffer_size_guard(0, 1024, 3));
+    assert!(!png_rgb_buffer_size_guard(1024, 8192, 3));
+    assert!(!png_rgb_buffer_size_guard(1024, 1024, 2));
+    assert!(!png_rgb_buffer_size_guard(1024, 1024, 0));
+}

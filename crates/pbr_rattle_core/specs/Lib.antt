@@ -1,0 +1,69 @@
+-- Copyright 2026 apenugon / maraca contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Value-level AnTT specifications for pbr_rattle_core v0.1.0
+-- (seamless torus tiling, power-of-two texture dimensions, fixed-point u8
+-- preserving arithmetic, tangent-space normal encoding, AO occlusion, FBM
+-- octave bounds, and PNG scanline buffer-size guards).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, true, ◌&&◌, ◌≡◌, ◌-◌, ◌*◌, ◌||◌
+
+-- 1. Exact torus wrap of a coordinate into [0..=period-1].
+abbrev pub torus_wrap_spec : ℕ → ℕ → ℕ
+torus_wrap_spec coord period = coord % period
+
+-- 2. Seamless right/down neighbor with torus +1 wrap.
+abbrev pub torus_step_plus_one_spec : ℕ → ℕ → ℕ
+torus_step_plus_one_spec coord period =
+  (cond (ltb coord 4294967294) (coord + 1) 4294967294) % period
+-- 3. Seamless left/up neighbor with torus -1 wrap:
+--    wraps 0 to (period - 1) so left/up edge texels seamlessly tile across 0.
+abbrev pub torus_step_minus_one_spec : ℕ → ℕ → ℕ
+torus_step_minus_one_spec coord period =
+  (cond (eqb coord 0) (period - 1) (coord - 1)) % period
+
+-- 4. Texture dimension must be a power of two in {64..=4096}.
+abbrev pub tex_dim_valid_guard_spec : ℕ → Bool
+tex_dim_valid_guard_spec size =
+  eqb size 64 || eqb size 128 || eqb size 256 || eqb size 512
+    || eqb size 1024 || eqb size 2048 || eqb size 4096
+
+-- 5. Pixel (x, y) is a valid in-bounds index of a w×h texture (max 4096²).
+abbrev pub pixel_index_bounds_guard_spec : ℕ → ℕ → ℕ → ℕ → Bool
+pixel_index_bounds_guard_spec x y w h =
+  ltb x w && ltb y h && leb w 4096 && leb h 4096
+
+-- 6. Fixed-point linear interpolation of two u8 channels (works for both a ≤ b and a > b):
+--    `(a * (255 - t) + b * t) / 255`.
+abbrev pub fixed_lerp_u8_spec : ℕ → ℕ → ℕ → ℕ
+fixed_lerp_u8_spec a b t = (a * (255 - t) + b * t) / 255
+
+-- 7. Smooth cubic Hermite rise on t ≤ 255 fixed-point:
+--    `tt = (t*t)/255`; `out = (t*tt)/255`  (≈ t³/255²).
+abbrev pub smoothstep_u8_spec : ℕ → ℕ
+smoothstep_u8_spec = λ t. ((t * t) / 255 * t) / 255
+
+-- 8. Saturating clamp of any u32 channel value into [0..=255].
+abbrev pub clamp_u8_spec : ℕ → ℕ
+clamp_u8_spec v = cond (ltb 255 v) 255 v
+
+-- 9. Encode a signed-biased tangent-space normal delta component (raw normal
+--    component in [0..=510], 255 = flat) into a PNG byte in [0..=255].
+abbrev pub normal_component_encode_spec : ℕ → ℕ
+normal_component_encode_spec delta_biased =
+  clamp_u8_spec ((delta_biased * 255) / 510)
+
+-- 10. Ambient-occlusion channel: multiplicative cavity darkening.
+abbrev pub ao_occlusion_channel_spec : ℕ → ℕ → ℕ
+ao_occlusion_channel_spec base cavity = (base * cavity) / 255
+
+-- 11. FBM octave count must be in [1..=8].
+abbrev pub fbm_octaves_guard_spec : ℕ → Bool
+fbm_octaves_guard_spec octaves = leb 1 octaves && leb octaves 8
+
+-- 12. PNG raw scanline buffer size guard: legal w, h, and channel count.
+abbrev pub png_rgb_buffer_size_guard_spec : ℕ → ℕ → ℕ → Bool
+png_rgb_buffer_size_guard_spec w h bpp =
+  leb 1 w && leb w 4096 && leb 1 h && leb h 4096 &&
+    (eqb bpp 1 || eqb bpp 3 || eqb bpp 4)
