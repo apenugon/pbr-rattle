@@ -12,6 +12,7 @@
 
 mod lit_preview;
 mod materials;
+mod mcp;
 mod noise;
 mod png;
 
@@ -41,7 +42,7 @@ fn argv_next(argv: &Vec<Vec<u8>>, i: usize) -> Vec<u8> {
 
 /// Look up a preset id by name (case-insensitive ASCII). Returns u32::MAX
 /// when not found.
-fn find_preset(name: &[u8]) -> u32 {
+pub fn find_preset(name: &[u8]) -> u32 {
     for id in 0..preset_count() {
         let pname = preset_name(id);
         if eq_ci(name, pname) {
@@ -73,13 +74,13 @@ fn lower(b: u8) -> u8 {
     }
 }
 
-fn push_bytes(out: &mut Vec<u8>, s: &[u8]) {
+pub fn push_bytes(out: &mut Vec<u8>, s: &[u8]) {
     for i in 0..s.len() {
         out.push(s[i]);
     }
 }
 
-fn push_u32(out: &mut Vec<u8>, n: u32) {
+pub fn push_u32(out: &mut Vec<u8>, n: u32) {
     if n == 0 {
         out.push(b'0');
         return;
@@ -116,7 +117,7 @@ fn make_name(out: &mut Vec<u8>, base: &[u8], suffix: &[u8]) {
 /// Write one map plane set + sheet for a preset into `outdir`, returning
 /// the total PNG bytes written (0 on any write failure).
 #[unconfined]
-fn write_preset_pack(id: u32, size: u32, outdir: &[u8]) -> u64
+pub fn write_preset_pack(id: u32, size: u32, outdir: &[u8]) -> u64
     requires { size ≤ 4096 }
 {
     let name = preset_name(id);
@@ -229,7 +230,7 @@ fn write_png_named(outdir: &[u8], base: &[u8], data: &[u8]) -> bool {
 
 #[unconfined]
 fn print_help() {
-    let msg = b"pbr-rattle 0.1.0 - Zero-dep, formally verified, deterministic procedural PBR texture synthesizer (Rattle + AnTT)\n\n\\\nUSAGE:\n\\\n  pbr-rattle [PRESET] [-o OUTDIR] [--size N] [--all] [--check] [--bench N]\n\n\\\nPRESETS:\n\\\n  brick | cobblestone | brushed_metal | wood_planks | sci_fi_panel | terrain_rock\n\n\\\nOPTIONS:\n\\\n  -o, --out DIR   Output directory for PNG packs (default: .)\n\\\n  --size N        Texture size: 64 128 256 512 1024 2048 4096 (default: 256)\n\\\n  --all           Generate all 6 presets\n\\\n  --check         Verify guards + generation without writing files\n\\\n  --bench N       Run the generation pipeline N times and report timing\n\n\\\nOUTPUT (per preset):\n\\\n  <preset>_albedo.png <preset>_normal.png <preset>_roughness.png\n\\\n  <preset>_height.png <preset>_ao.png <preset>_sheet.png (3x2 contact sheet\n\\\n  with Blinn-Phong lit 2x2 seamless tiled preview)\n";
+    let msg = b"pbr-rattle 0.2.0 - Zero-dep, formally verified, deterministic procedural PBR texture synthesizer + MCP server (Rattle + AnTT)\n\n\\\nUSAGE:\n\\\n  pbr-rattle [PRESET] [-o OUTDIR] [--size N] [--all] [--check] [--bench N]\n\\\n  pbr-rattle --mcp\n\n\\\nPRESETS:\n\\\n  brick | cobblestone | brushed_metal | wood_planks | sci_fi_panel | terrain_rock\n\n\\\nOPTIONS:\n\\\n  -o, --out DIR   Output directory for PNG packs (default: .)\n\\\n  --size N        Texture size: 64 128 256 512 1024 2048 4096 (default: 256)\n\\\n  --all           Generate all 6 presets\n\\\n  --mcp           Run as a stdio Model Context Protocol (MCP) JSON-RPC 2.0 server\n\\\n  --check         Verify guards + generation without writing files\n\\\n  --bench N       Run the generation pipeline N times and report timing\n\n\\\nOUTPUT (per preset):\n\\\n  <preset>_albedo.png <preset>_normal.png <preset>_roughness.png\n\\\n  <preset>_height.png <preset>_ao.png <preset>_sheet.png (3x2 contact sheet\n\\\n  with Blinn-Phong lit 2x2 seamless tiled preview)\n";
     let mut out = io::stdout();
     let _ = out.write_all(msg);
 }
@@ -247,6 +248,7 @@ fn main() -> ExitCode {
     let mut size: u32 = 256;
     let mut all: bool = false;
     let mut check_only: bool = false;
+    let mut mcp_mode: bool = false;
     let mut bench_iters: u32 = 0;
 
     let mut i: usize = 1;
@@ -257,8 +259,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         } else if eq_ci(arg, b"-V") || eq_ci(arg, b"--version") {
             let mut out = io::stdout();
-            let _ = out.write_all(b"pbr-rattle 0.1.0 (Rattle + AnTT verified static ELF)\n");
+            let _ = out.write_all(b"pbr-rattle 0.2.0 (Rattle + AnTT verified static ELF, MCP stdio)\n");
             return ExitCode::SUCCESS;
+        } else if eq_ci(arg, b"--mcp") {
+            mcp_mode = true;
         } else if eq_ci(arg, b"--all") {
             all = true;
         } else if eq_ci(arg, b"--check") {
@@ -293,6 +297,10 @@ fn main() -> ExitCode {
             preset_id = id;
         }
         i = i + 1;
+    }
+
+    if mcp_mode {
+        return mcp::run_mcp_stdio();
     }
 
     if !tex_dim_valid_guard(size) {
