@@ -230,7 +230,7 @@ fn write_png_named(outdir: &[u8], base: &[u8], data: &[u8]) -> bool {
 
 #[unconfined]
 fn print_help() {
-    let msg = b"pbr-rattle 0.2.0 - Zero-dep, formally verified, deterministic procedural PBR texture synthesizer + MCP server (Rattle + AnTT)\n\n\\\nUSAGE:\n\\\n  pbr-rattle [PRESET] [-o OUTDIR] [--size N] [--all] [--check] [--bench N]\n\\\n  pbr-rattle --mcp\n\n\\\nPRESETS:\n\\\n  brick | cobblestone | brushed_metal | wood_planks | sci_fi_panel | terrain_rock\n\n\\\nOPTIONS:\n\\\n  -o, --out DIR   Output directory for PNG packs (default: .)\n\\\n  --size N        Texture size: 64 128 256 512 1024 2048 4096 (default: 256)\n\\\n  --all           Generate all 6 presets\n\\\n  --mcp           Run as a stdio Model Context Protocol (MCP) JSON-RPC 2.0 server\n\\\n  --check         Verify guards + generation without writing files\n\\\n  --bench N       Run the generation pipeline N times and report timing\n\n\\\nOUTPUT (per preset):\n\\\n  <preset>_albedo.png <preset>_normal.png <preset>_roughness.png\n\\\n  <preset>_height.png <preset>_ao.png <preset>_sheet.png (3x2 contact sheet\n\\\n  with Blinn-Phong lit 2x2 seamless tiled preview)\n";
+    let msg = b"pbr-rattle 0.2.1 - Zero-dep, formally verified, deterministic procedural PBR texture synthesizer + MCP server (Rattle + AnTT)\n\n\\\nUSAGE:\n\\\n  pbr-rattle [PRESET] [-o OUTDIR] [--size N] [--all] [--check] [--bench N]\n\\\n  pbr-rattle --mcp\n\n\\\nPRESETS:\n\\\n  brick | cobblestone | brushed_metal | wood_planks | sci_fi_panel | terrain_rock\n\n\\\nOPTIONS:\n\\\n  -o, --out DIR   Output directory for PNG packs (default: .)\n\\\n  --size N        Texture size: 64 128 256 512 1024 2048 4096 (default: 256)\n\\\n  --all           Generate all 6 presets\n\\\n  --mcp           Run as a stdio Model Context Protocol (MCP) JSON-RPC 2.0 server\n\\\n  --check         Verify guards + generation without writing files\n\\\n  --bench N       Run the generation pipeline N times and report timing\n\n\\\nOUTPUT (per preset):\n\\\n  <preset>_albedo.png <preset>_normal.png <preset>_roughness.png\n\\\n  <preset>_height.png <preset>_ao.png <preset>_sheet.png (3x2 contact sheet\n\\\n  with Blinn-Phong lit 2x2 seamless tiled preview)\n";
     let mut out = io::stdout();
     let _ = out.write_all(msg);
 }
@@ -259,7 +259,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         } else if eq_ci(arg, b"-V") || eq_ci(arg, b"--version") {
             let mut out = io::stdout();
-            let _ = out.write_all(b"pbr-rattle 0.2.0 (Rattle + AnTT verified static ELF, MCP stdio)\n");
+            let _ = out.write_all(b"pbr-rattle 0.2.1 (Rattle + AnTT verified static ELF, MCP stdio)\n");
             return ExitCode::SUCCESS;
         } else if eq_ci(arg, b"--mcp") {
             mcp_mode = true;
