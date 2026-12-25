@@ -7,6 +7,8 @@ No Blender. No Substance Designer. No GPU driver. No Python, NumPy, Pillow, or I
 [![maraca.dev pbr_rattle_core proof](https://maraca.dev/badge/pbr_rattle_core.svg)](https://maraca.dev/#/seeds/pbr_rattle_core)
 [![maraca.dev pbr_rattle_core couplet](https://maraca.dev/badge/pbr_rattle_core-couplet.svg)](https://maraca.dev/#/seeds/pbr_rattle_core)
 [![maraca.dev pbr_rattle proof](https://maraca.dev/badge/pbr_rattle.svg)](https://maraca.dev/#/seeds/pbr_rattle)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-apenugon-pbr-rattle-11c6bb02/badge.svg)](https://www.tensorblock.co/mcp/servers/github-apenugon-pbr-rattle-11c6bb02)
+
 
 ---
 
