@@ -43,6 +43,8 @@ mkdir -p out && ./pbr-rattle --all -o out --size 512
 
 ```bash
 maraca install pbr_rattle
+# or add the verified core crate with upstream cargo-rattle (built-in maraca index):
+cargo rattle add pbr_rattle_core --index maraca
 mkdir -p out && pbr_rattle cobblestone -o out --size 1024
 ```
 
