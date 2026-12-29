@@ -4,6 +4,7 @@
 
 No Blender. No Substance Designer. No GPU driver. No Python, NumPy, Pillow, or ImageMagick. Generate seamless tileable 5-map PBR material packs (**Albedo + OpenGL Tangent-Space Normal + Roughness + Height + Cavity AO**) plus a **3×2 Blinn-Phong lit 2×2 tiled contact sheet** in ~22–76 ms at 512×512 — bit-for-bit identical across runs and machines.
 
+[![Built with maraca](https://img.shields.io/badge/built%20with-maraca-f5b82e)](https://github.com/apenugon/maraca)
 [![maraca.dev pbr_rattle_core proof](https://maraca.dev/badge/pbr_rattle_core.svg)](https://maraca.dev/#/seeds/pbr_rattle_core)
 [![maraca.dev pbr_rattle_core couplet](https://maraca.dev/badge/pbr_rattle_core-couplet.svg)](https://maraca.dev/#/seeds/pbr_rattle_core)
 [![maraca.dev pbr_rattle proof](https://maraca.dev/badge/pbr_rattle.svg)](https://maraca.dev/#/seeds/pbr_rattle)
